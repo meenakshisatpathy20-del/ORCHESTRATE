@@ -655,6 +655,13 @@ fall inside the window that played when played_windows are given.
 No markdown. Every number you write must come from the dossier."""
 
 
+def _as_obj(j):
+    """Some models wrap the object in a list; unwrap it, else return {} so verify() asks for a repair."""
+    if isinstance(j, list):
+        j = next((x for x in j if isinstance(x, dict)), {})
+    return j if isinstance(j, dict) else {}
+
+
 def write(dossier_obj: dict, feedback: str | None = None) -> dict:
     msgs = [{"role": "system", "content": SYSTEM},
             {"role": "user", "content": "DOSSIER\n" + json.dumps(dossier_obj, ensure_ascii=False, default=str,
@@ -744,17 +751,19 @@ def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, d
     if use_llm:
         try:
             r = write(d)
-            written = r["json"]
+            written = _as_obj(r["json"])
             trace["llm"].append({"model": r.get("model"), "cached": r["cached"], "usage": r["usage"]})
             issues = verify(written, d)
             if issues:
                 trace["verify_first"] = issues
                 r2_ = write(d, "; ".join(issues))
-                cand = r2_["json"]
+                cand = _as_obj(r2_["json"])
                 trace["llm"].append({"model": r2_.get("model"), "cached": r2_["cached"], "usage": r2_["usage"]})
                 if len(verify(cand, d)) <= len(issues):
                     written = cand
             trace["verify_final"] = verify(written, d)
+            if any(i.startswith("missing key") for i in trace["verify_final"]):
+                raise ValueError("writer output missing keys after repair")
         except Exception as e:
             trace["llm_error"] = repr(e)[:400]
             written = fallback_text(ev, case_id, cells, money, traps)
