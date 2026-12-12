@@ -25,6 +25,12 @@ from .evidence import Evidence, r2
 from .traps import counterfactuals, detect
 
 WRITER_MODEL = "gemini-3.5-flash-lite"
+ASKS_TEST_OR_CREATIVE = re.compile(
+    r"\b(propos\w*|design(?!ated)\w*|sketch\w*|draft\w* a (controlled )?test|recommend a (single )?\w* ?edit|"
+    r"write a testable|test next|next test|follow-up test|what to test|test a cut|opening edit|new creative|"
+    r"creative brief|copy experiment|controlled (next )?test|useful next test|how would you test|single creative edit|"
+    r"borrow that angle|next edit|a test for|an? (?:A/B|text-only A/B) test|comparison that tests|test (?:plan|idea))",
+    re.I)
 WORDNUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7}
 MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july", "august",
                                        "september", "october", "november", "december"], 1)}
@@ -353,6 +359,102 @@ def _creative(ev, ad_id, played=None):
     return d
 
 
+def _secs(ts):
+    m = re.match(r"(\d+):(\d+(?:\.\d+)?)", str(ts or ""))
+    return int(m.group(1)) * 60 + float(m.group(2)) if m else None
+
+
+def creative_hints(ev, cells) -> list[dict]:
+    """Best-engagement video moment per ad, paired with what is on screen then (from the cached inspection)."""
+    from .media import CACHE
+    import hashlib
+    hints, seen = [], set()
+    for x in cells:
+        for did in x["deliveries"]:
+            v = ev.video_segments(did)
+            segs = v.get("segments") or []
+            if not segs or x["ad_id"] in seen:
+                continue
+            seen.add(x["ad_id"])
+            best = max(segs, key=lambda sg: (sg["cta_per_100_playbacks"] or 0))
+            first = min(segs, key=lambda sg: sg["start_ms"])
+            a, b = best["start_ms"] / 1000, best["end_ms"] / 1000
+            shows = []
+            for f in ev.s.media_files(ev.s.ads[x["ad_id"]]):
+                cp = CACHE / f"{hashlib.sha256(f.encode()).hexdigest()[:16]}.json"
+                if not cp.exists():
+                    continue
+                for item in json.loads(cp.read_text()).get("timeline") or []:
+                    fa, fb = _secs(item.get("from")), _secs(item.get("to"))
+                    if fa is None:
+                        continue
+                    fb = fb if fb is not None else fa + 1
+                    if fa < b + 0.5 and fb > a - 0.5:
+                        shows.append({"from": item.get("from"), "to": item.get("to"), "shows": item.get("shows"),
+                                      "on_screen_text": item.get("on_screen_text")})
+            hints.append({"ad": x["ad_id"], "delivery": did, "played_window": v.get("played_window"),
+                          "best_cta_segment": {"id": best["segment_report_id"], "timestamp": best["timestamp"],
+                                               "cta_per_100_playbacks": best["cta_per_100_playbacks"],
+                                               "retention_pct": best["retention_pct"]},
+                          "opening_segment": {"id": first["segment_report_id"], "timestamp": first["timestamp"],
+                                              "cta_per_100_playbacks": first["cta_per_100_playbacks"]},
+                          "on_screen_during_best_segment": shows[:3]})
+    return hints
+
+
+def plan_facts(ev, case_id, cells, money, tests) -> list[str]:
+    """Plain-English statements of the computed plan; the writer must not contradict them."""
+    c = ev.case_context(case_id)
+    lim = f"{c['sec_op']} {c['sec_limit']:g}%"
+    by = {(x["ad_id"], x["scope_id"]): x for x in cells}
+    facts = []
+    for a in money["allocations"]:
+        x = by[(a["ad_variant_id"], a["scope"]["scope_id"])]
+        s = x["secondary"]
+        facts.append(f"FUNDED: {x['ad_id']} in {x['region']} ({x['scope_id']}) gets ${a['allocation_usd']:g} "
+                     f"(cap ${x['binding_cap_usd']:g}); {c['objective']} {x['primary']['value']}; "
+                     f"{c['sec_metric']} {s['value']}% ({s['numerator']} of {s['denominator']}) passes {lim}."
+                     if x["binding_cap_usd"] is not None else
+                     f"FUNDED: {x['ad_id']} in {x['region']} ({x['scope_id']}) gets ${a['allocation_usd']:g}.")
+    funded = {(a["ad_variant_id"], a["scope"]["scope_id"]) for a in money["allocations"]}
+    for x in cells:
+        if (x["ad_id"], x["scope_id"]) in funded:
+            continue
+        s = x["secondary"]
+        if not x["eligible"]:
+            why = "scope is not eligible for this client (excluded regardless of its numbers)"
+        elif x["primary"]["status"] != "confirmed":
+            why = f"qualifying outcomes are {x['primary']['status']}" + (
+                f", expected {x['pending_settles_on'][0]}" if x["pending_settles_on"] else "")
+        elif s["status"] == "pending":
+            why = f"{c['sec_metric']} is pending until {x['pending_settles_on'][0] if x['pending_settles_on'] else '?'}" \
+                  f"{' (after the decision deadline ' + c['deadline'] + ')' if x['pending_after_deadline'] else ''}"
+        elif s["meets_limit"] is False:
+            why = f"{c['sec_metric']} {s['value']}% ({s['numerator']} of {s['denominator']}) misses {lim}"
+        elif s["meets_limit"] is None:
+            why = f"{c['sec_metric']} is {s['status']}"
+        elif x["binding_cap_usd"] == 0:
+            why = "its current spend limit is $0"
+        else:
+            sk = next((k["skipped"] for k in money.get("skipped", []) if k["ad_id"] == x["ad_id"]
+                       and k["scope_id"] == x["scope_id"]), None)
+            why = sk or "lower efficiency than the funded options, and the budget or caps ran out"
+        facts.append(f"NOT FUNDED: {x['ad_id']} in {x['region']} ({x['scope_id']}): {why}.")
+    facts.append(f"UNALLOCATED: ${money['unallocated_budget_usd']:g} of ${c['budget']:g}.")
+    for t in tests:
+        if "available_for_test_usd" in t:
+            room = r2(t["available_for_test_usd"] - t["estimated_cost_usd"])
+            facts.append(f"TEST ({t.get('option')}): costs ${t['estimated_cost_usd']:g} for both arms"
+                         f"{' incl. setup' if t.get('setup_fee_usd') else ''}; balance after rollout "
+                         f"${t['available_for_test_usd']:g}; " + (f"fits with ${room:g} to spare" if room >= 0 else
+                                                                   f"short by ${-room:g}") +
+                         (f"; each arm could afford ${t['affordable_per_arm_usd']:g}" if room < 0 else "") +
+                         (f"; result date {t['result_date']}" if t.get("result_date") else "") +
+                         (f" vs needed by {t['result_needed_by']} -> {'in time' if t.get('fits_deadline') else 'too late'}"
+                          if t.get("result_needed_by") else "") + ".")
+    return facts
+
+
 def dossier(ev, case_id, cells, money, terms, tests, traps, cfs, checks) -> dict:
     c = ev.case_context(case_id)
     b = ev.s.briefs.get(c["campaign_id"], {})
@@ -379,6 +481,8 @@ def dossier(ev, case_id, cells, money, terms, tests, traps, cfs, checks) -> dict
                                       "held_fixed": (m.get("held_fixed") or "")[:300]} for m in mem]
                                for arm, mem in cm["arms"].items()}})
     return {
+        "plan_facts": plan_facts(ev, case_id, cells, money, tests),
+        "request_asks_for_test_or_creative": bool(ASKS_TEST_OR_CREATIVE.search(c["question"])) or bool(tests),
         "case": {k: c[k] for k in ("case_id", "as_of", "deadline", "budget", "objective", "event", "outcome_value",
                                    "incentive", "sec_metric", "sec_op", "sec_limit", "question")},
         "brief": {"title": b.get("title"), "primary_metric": b.get("primary_metric"),
@@ -397,6 +501,7 @@ def dossier(ev, case_id, cells, money, terms, tests, traps, cfs, checks) -> dict
         "creative_checks": checks,
         "comparisons": comps,
         "video_segments": segs[:6],
+        "creative_hints": creative_hints(ev, cells),
         "creatives": [_creative(ev, a, played.get(a)) for a in ads][:8],
     }
 
@@ -406,10 +511,9 @@ computed and verified by the planning engine from evidence visible at the cutoff
 to explain it and to write the creative and test parts of the plan.
 
 Return ONE JSON object with exactly these keys:
-Scope rule: include creative_recommendations only when the request asks about a creative, edit, opening, crop,
-copy, image, video, language, test or what to make/keep; include a proposed test only when the request asks for
-a test/comparison/next experiment or test_feasibility is present. Otherwise return [] for that key. Analyzed
-comparisons are always reported when one is listed in the dossier.
+Scope rule: if request_asks_for_test_or_creative is true, give 1-2 creative_recommendations AND exactly one
+proposed test built on the same edit. If it is false, return [] for creative_recommendations and no proposed
+test. Analyzed comparisons are always reported when one is listed in the dossier and visible at the cutoff.
 "creative_recommendations": array of {"ad_variant_id": ad id or null for a new idea, "element": the creative
    part (e.g. "video opening", "headline", "CTA", "image crop", "caption line"), "action": "keep"|"edit"|"make",
    "proposed_change": what to do, "reference": exact timestamp (mm:ss–mm:ss from the start of the original
@@ -430,13 +534,18 @@ comparisons are always reported when one is listed in the dossier.
    only numbers that appear in the dossier.
 "term_reading": your own reading of the request's numeric terms, as {"min_outcomes": int|null,
    "per_arm_usd": number|null, "setup_fee_usd": number|null, "single_block": bool}.
+Ground truth: plan_facts states the computed plan. Never contradict it: name exactly the FUNDED ads and markets
+it lists, give the NOT FUNDED reasons it gives, and use its test cost/balance/room numbers verbatim.
+proposed_change must be a concrete creative instruction (the new line of copy, the shot to open with, the crop),
+never a restatement of the request. Never use the words "trap", "cell", "engine" or "dossier".
 Style: write like a senior planner briefing a client. Use money as "$6.00 per order", rates as "12% (3 of 25)",
 dates as "Jun 8". Never mention the engine, greedy rules, cells or JSON field names. Name markets by region.
 Facts to respect: a comparison whose design_flags include isolated_single_change=true DID isolate one change, so
 the varied element may get the credit; if the flag is absent, say the arms differ in more than one way and judge
 only the full ads. Pooled arm results are in arm_summary. In creative recommendations, quote what is visible or
 said in the creative (from the creatives' media timeline, on-screen text or copy) at the cited timestamp, and
-use video segment engagement to choose the moment (highest cta_per_100_playbacks / retention). Timestamps must
+use video segment engagement to choose the moment: creative_hints pairs the best CTA segment with what is on
+screen then; a strong later moment is a candidate for a new opening (cite its segment id as source_id). Timestamps must
 fall inside the window that played when played_windows are given.
 No markdown. Every number you write must come from the dossier."""
 
@@ -470,6 +579,22 @@ def verify(out: dict, d: dict) -> list[str]:
             issues.append(f"missing key {k}")
     if issues:
         return issues
+    if d.get("request_asks_for_test_or_creative"):
+        if not out.get("creative_recommendations"):
+            issues.append("the request asks for a test or creative edit: give 1-2 creative_recommendations")
+        if not any(isinstance(c, dict) and c.get("status") == "proposed" for c in out.get("comparisons", [])):
+            issues.append("the request asks for a test: add exactly one proposed test")
+    funded = {a["ad_variant_id"] for a in d["allocation"]["allocations"]}
+    rat = out.get("rationale", "")
+    for sent in re.split(r"(?<=[.!?])\s+", rat):
+        if re.search(r"\bfund|\bbook|\ballocat|\bgets\b|\breserve", sent, re.I) and not re.search(
+                r"\bnot\b|reject|skip|exclud|instead|rather|cannot|n't|no ", sent, re.I):
+            for ad in re.findall(r"ad_\d+", sent, re.I):
+                if ad.lower() not in funded:
+                    issues.append(f"rationale says {ad} is funded but it is not (funded: {sorted(funded) or 'none'})")
+    for ad in funded:
+        if ad.lower() not in rat.lower():
+            issues.append(f"rationale must name funded {ad}")
     known = _numbers(d)
     derived = set()
     for a in known:
@@ -531,6 +656,13 @@ def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, d
     else:
         written = fallback_text(ev, case_id, cells, money, traps)
     comps = [x for x in written.get("comparisons", []) if isinstance(x, dict)]
+    asks = d["request_asks_for_test_or_creative"]
+    if not asks:
+        comps = [x for x in comps if x.get("status") != "proposed"]
+        written["creative_recommendations"] = []
+    else:
+        props = [x for x in comps if x.get("status") == "proposed"]
+        comps = [x for x in comps if x.get("status") != "proposed"] + props[:1]
     for x in comps:
         for k in ("arms", "varied", "held_fixed"):
             v = x.get(k)

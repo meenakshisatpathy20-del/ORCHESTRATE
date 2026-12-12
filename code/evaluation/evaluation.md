@@ -8,6 +8,14 @@ Evaluator: `code/evaluation/main.py`. It re-derives the evidence from the raw ta
 - Verdicts: PASS 386, PASS_WITH_NOTES 114
 - Cases with hard issues by category: none
 
+## Sample requests vs worked plans
+
+- Allocation exact match: 37/37
+- Decision metric primary value match: 270/270; secondary limit check match: 270/270
+- Evidence source recall: 712/752
+- Analyzed comparison recall: 2/2
+- Agreement on whether to propose a test: 37/37; on whether to recommend a creative change: 37/37
+
 ## Verdict per scored case
 
 | case_id | verdict | evidence | reasoning | decision | notes |
