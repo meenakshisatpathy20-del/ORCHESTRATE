@@ -9,3 +9,5 @@ __pycache__/
 .venv/
 .env
 .llm_cache/
+code/runs/
+.media_cache/

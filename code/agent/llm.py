@@ -24,6 +24,19 @@ CACHE_DIR = Path(os.environ.get("LLM_CACHE_DIR", Path(__file__).resolve().parent
 
 _lock = threading.Lock()
 USAGE: dict[str, dict] = {}
+_rate_lock = threading.Lock()
+_next_slot = [0.0]
+RPM = float(os.environ.get("LLM_RPM", "12"))
+
+
+def _wait_slot():
+    """Space live calls evenly across threads to stay inside free-tier requests-per-minute."""
+    with _rate_lock:
+        now = time.time()
+        slot = max(now, _next_slot[0])
+        _next_slot[0] = slot + 60.0 / RPM
+    if slot > now:
+        time.sleep(slot - now)
 
 
 def _record(model, usage, cached):
@@ -68,6 +81,7 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
     delay = 4.0
     last_err = None
     for attempt in range(retries):
+        _wait_slot()
         req = urllib.request.Request(f"{BASE_URL}/chat/completions", data=req_data, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "Authorization": f"Bearer {api_key}"})
@@ -78,6 +92,8 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code}: {e.read()[:400]!r}"
             if e.code in (429, 500, 502, 503, 504):
+                if os.environ.get("LLM_VERBOSE"):
+                    print(f"[llm] {model} retry after {last_err[:300]}", flush=True)
                 time.sleep(delay)
                 delay = min(delay * 2, 90)
                 continue

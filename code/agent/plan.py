@@ -1,0 +1,584 @@
+"""Case planner: evidence -> constraints -> money -> written plan -> verified row.
+
+Pipeline for one case
+  1. Evidence engine builds per-(scope, ad) cells visible at the cutoff (evidence.py).
+  2. Request terms are read from the question and the signed limit notes (block quotes, signed
+     contributions, minimum outcomes, test prices and timing).
+  3. Creative requirements written into spend limits are checked by a vision model against the
+     footage that actually played, or the crop that was cleared (media.compliance_check).
+  4. The allocator does the money (greedy by efficiency within caps, or one indivisible block).
+  5. Trap radar + counterfactual thresholds + comparisons + creative timelines go into a compact
+     dossier; one LLM call writes creative recommendations, comparisons and the rationale.
+  6. A verifier checks schema, IDs and every number in the prose against the dossier; one repair
+     call is made if it fails. Decision metrics and evidence refs are produced deterministically.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from datetime import date
+
+from . import llm
+from .allocator import allocate, project_block, test_feasibility
+from .evidence import Evidence, r2
+from .traps import counterfactuals, detect
+
+WRITER_MODEL = "gemini-3.5-flash-lite"
+WORDNUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7}
+MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july", "august",
+                                       "september", "october", "november", "december"], 1)}
+
+
+# ====================================================================== request terms
+def _money(s):
+    return float(s.replace(",", ""))
+
+
+def _date_in(text: str, year: int) -> str | None:
+    m = re.search(r"(20\d\d-\d\d-\d\d)", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(" + "|".join(MONTHS) + r")\s+(\d{1,2})\b", text, re.I)
+    if m:
+        return date(year, MONTHS[m.group(1).lower()], int(m.group(2))).isoformat()
+    return None
+
+
+def read_terms(ev: Evidence, case_id: str, cells: list[dict]) -> dict:
+    c = ev.case_context(case_id)
+    q = c["question"]
+    year = int(c["as_of"][:4])
+    elig = [x for x in cells if x["eligible"]]
+    reasons = {x["ad_id"]: (x["ad_limit"].get("reason") or "") for x in elig}
+    t: dict = {"min_outcomes": None, "mode": "greedy", "contribution": {}, "block_price": {}, "test": []}
+    m = re.search(r"at least (\d+) confirmed outcomes", q)
+    if m:
+        t["min_outcomes"] = int(m.group(1))
+    if re.search(r"at most one complete block|full-budget alternatives|Use at most one|one more \$\d+ block|"
+                 r"book just one|can take one .* booking|reserved one .* block", q, re.I):
+        t["mode"] = "single_block"
+    # signed contributions
+    for amt, ad in re.findall(r"\$(\d+(?:\.\d+)?)(?: per qualifying \w+)? for (ad_\d+)", q):
+        t["contribution"][ad] = _money(amt)
+    for ad, rs in reasons.items():
+        m = re.search(r"Contribution is \$(\d+(?:\.\d+)?) per qualifying", rs)
+        if m:
+            t["contribution"][ad] = _money(m.group(1))
+        m = re.search(r"\$(\d+(?:\.\d+)?) total, one market and ad|full \$(\d+(?:\.\d+)?) booking", rs)
+        if m:
+            t["block_price"][ad] = _money(m.group(1) or m.group(2))
+    # test terms: request text + any signed note that carries them
+    src = " ".join([q] + [r for r in reasons.values() if re.search(r"per arm|each arm|setup", r, re.I)])
+    opts = re.findall(r"(\w+) costs \$(\d+(?:\.\d+)?) total, needs (\d+)(?: assigned users)? per arm, "
+                      r"(?:has (\d+) available per arm in total, and delivers (\d+) per arm per day|"
+                      r"can deliver (\d+) per arm per day, and has (\d+) approved unique users per arm)", src)
+    start = None
+    m = re.search(r"(?:test slot is|begins|Start|starts?(?: on)?)\s+((?:20\d\d-\d\d-\d\d)|(?:" +
+                  "|".join(MONTHS) + r")\s+\d{1,2})", src, re.I)
+    if m:
+        start = _date_in(m.group(1), year)
+    m = re.search(r"Allow (\w+) (?:more )?days? after delivery", src, re.I)
+    review = (WORDNUM.get(m.group(1).lower()) or int(m.group(1))) if m and (
+        m.group(1).isdigit() or m.group(1).lower() in WORDNUM) else 0
+    m = re.search(r"(?:the )?(" + "|".join(MONTHS) + r")\s+(\d{1,2}) result deadline|result (?:is )?needed by "
+                  r"(\S+ \d{1,2})|review date (?:is )?(\S+ \d{1,2})", q, re.I)
+    readout = None
+    if m:
+        readout = _date_in(" ".join(g for g in m.groups() if g), year)
+    for name, cost, need, avail1, perday1, perday2, avail2 in opts:
+        t["test"].append({"option": name, "total_cost_usd": _money(cost), "users_per_arm": int(need),
+                          "available_per_arm": int(avail1 or avail2), "per_day_per_arm": int(perday1 or perday2),
+                          "start_date": start, "review_days": review, "readout_date": readout})
+    if not opts:
+        per_arm = None
+        m = re.search(r"\$(\d+(?:\.\d+)?)(?: of media)? (?:for each|per|each) arm|media floor is \$(\d+(?:\.\d+)?) "
+                      r"for each arm|Media is \$(\d+(?:\.\d+)?) per arm|experiment at \$(\d+(?:\.\d+)?) of media for "
+                      r"each arm|at least \$(\d+(?:\.\d+)?) of media per arm|\$(\d+(?:\.\d+)?)-per-arm", src, re.I)
+        if m:
+            per_arm = _money(next(g for g in m.groups() if g))
+        if per_arm is not None:
+            setup = 0.0
+            m = re.search(r"one-time \$(\d+(?:\.\d+)?) setup|setup (?:fee )?(?:is )?\$(\d+(?:\.\d+)?)|"
+                          r"\$(\d+(?:\.\d+)?) (?:one-time )?setup|readout setup is \$(\d+(?:\.\d+)?)", src, re.I)
+            if m:
+                setup = _money(next(g for g in m.groups() if g))
+            need = re.search(r"(\d+) (?:distinct |unique )?eligible (?:recipients|people) per arm|book (\d+) distinct|"
+                             r"takes (\d+) unique eligible people per arm", src)
+            avail = re.search(r"(\d+) available per arm", src)
+            perday = re.search(r"(\d+) assigned per arm per day|assign (\d+) per arm each day|(\d+) per arm per day",
+                               src)
+            g = lambda mm: int(next(x for x in mm.groups() if x)) if mm else None  # noqa: E731
+            t["test"].append({"option": "requested test", "per_arm_usd": per_arm, "setup_fee_usd": setup,
+                              "users_per_arm": g(need), "available_per_arm": g(avail), "per_day_per_arm": g(perday),
+                              "start_date": start, "review_days": review, "readout_date": readout})
+    return t
+
+
+def apply_signed_contribution(c: dict, cells: list[dict], terms: dict) -> None:
+    """Net value uses the signed per-outcome contribution (minus any per-order incentive) when the
+    request gives one per ad instead of a single outcome value."""
+    if c["objective"] != "net_value":
+        return
+    for x in cells:
+        contrib = terms["contribution"].get(x["ad_id"])
+        if contrib is None or x["qualifying_outcomes"] is None:
+            continue
+        unit = contrib - (c["incentive"] or 0)
+        net = r2(x["qualifying_outcomes"] * unit - x["spend_usd"])
+        x["primary"] = {"name": "net_value", "value": net, "unit": "USD", "status": "confirmed"}
+        x["efficiency"] = net / x["spend_usd"] if x["spend_usd"] else None
+        x["contribution_per_outcome"] = contrib
+
+
+# ====================================================================== creative checks
+def creative_checks(ev: Evidence, case_id: str, cells: list[dict], use_vlm: bool = True) -> list[dict]:
+    from .media import compliance_check
+    from .traps import _is_creative_rule
+    out = []
+    for x in cells:
+        rs = x["ad_limit"].get("reason") or ""
+        if not (x["eligible"] and rs and _is_creative_rule(rs) and x["binding_cap_usd"]):
+            continue
+        if re.search(r"Signed indivisible booking|Contribution is \$|per arm|each arm", rs):
+            continue
+        win = None
+        for did in x["deliveries"]:
+            v = ev.video_segments(did)
+            if v.get("played_window_ms"):
+                win = v["played_window_ms"]
+        if not use_vlm:
+            continue
+        try:
+            r = compliance_check(ev.s, x["ad_id"], rs, win,
+                                 scope_note=f"Placement: {x['region']}, {x['country']}.")
+        except Exception as e:  # keep going; the verdict stays unknown
+            r = {"ad_id": x["ad_id"], "satisfies": None, "reason": f"check failed: {e}"[:200]}
+        r.update(scope_id=x["scope_id"], limit_id=x["ad_limit"].get("limit_id"))
+        out.append(r)
+    return out
+
+
+# ====================================================================== money
+def plan_money(ev: Evidence, case_id: str, cells: list[dict], terms: dict, checks: list[dict]) -> dict:
+    c = ev.case_context(case_id)
+    exclude = {(k["ad_id"], k["scope_id"]) for k in checks if k.get("satisfies") is False}
+    if terms["mode"] == "single_block":
+        options = []
+        for x in cells:
+            if not x["eligible"] or (x["ad_id"], x["scope_id"]) in exclude:
+                continue
+            price = terms["block_price"].get(x["ad_id"]) or x["binding_cap_usd"] or c["budget"]
+            price = min(price, c["budget"])
+            ok = x["secondary"]["meets_limit"] is True and x["primary"]["status"] == "confirmed"
+            proj = project_block(price, x["spend_usd"], x["qualifying_outcomes"] or 0) if ok else None
+            o = {"ad_id": x["ad_id"], "scope_id": x["scope_id"], "price_usd": price, "projected_outcomes": proj,
+                 "qualifies": ok, "hist_spend_usd": x["spend_usd"], "hist_outcomes": x["qualifying_outcomes"]}
+            if c["objective"] == "net_value":
+                contrib = terms["contribution"].get(x["ad_id"], c["outcome_value"])
+                if contrib is not None and proj is not None:
+                    unit = contrib - (c["incentive"] or 0)
+                    o.update(contribution_per_outcome=contrib, incentive=c["incentive"] or 0,
+                             projected_net_value_usd=r2(proj * unit - price))
+                o["score"] = o.get("projected_net_value_usd")
+            else:
+                o["score"] = proj
+            options.append(o)
+        good = [o for o in options if o["qualifies"] and o["score"] is not None
+                and (c["objective"] != "net_value" or o["score"] > 0)]
+        good.sort(key=lambda o: (o["score"], -o["price_usd"]), reverse=True)
+        allocs = []
+        if good:
+            b = good[0]
+            allocs = [{"ad_variant_id": b["ad_id"], "scope": {"scope_id": b["scope_id"]},
+                       "allocation_usd": int(b["price_usd"]) if float(b["price_usd"]).is_integer() else b["price_usd"]}]
+        total = sum(a["allocation_usd"] for a in allocs)
+        un = r2(c["budget"] - total)
+        return {"allocations": allocs, "unallocated_budget_usd": int(un) if float(un).is_integer() else un,
+                "skipped": [], "block_options": options, "mode": "single_block"}
+    a = allocate(cells, c["budget"], c["objective"], min_outcomes=terms["min_outcomes"], exclude=exclude)
+    a["mode"] = "greedy"
+    return a
+
+
+def plan_tests(terms: dict, available: float) -> list[dict]:
+    res = []
+    for t in terms["test"]:
+        if "total_cost_usd" in t:
+            f = test_feasibility(per_arm_usd=t["total_cost_usd"] / 2, available_usd=available,
+                                 start_date=t["start_date"], users_per_arm=t["users_per_arm"],
+                                 per_day_per_arm=t["per_day_per_arm"], available_per_arm=t["available_per_arm"],
+                                 settle_days=t["review_days"], readout_date=t["readout_date"])
+        else:
+            f = test_feasibility(per_arm_usd=t["per_arm_usd"], setup_fee_usd=t["setup_fee_usd"],
+                                 available_usd=available, start_date=t["start_date"], users_per_arm=t["users_per_arm"],
+                                 per_day_per_arm=t["per_day_per_arm"], available_per_arm=t["available_per_arm"],
+                                 settle_days=t["review_days"], readout_date=t["readout_date"])
+            f["per_arm_usd"] = t["per_arm_usd"]
+            if t["setup_fee_usd"]:
+                f["setup_fee_usd"] = t["setup_fee_usd"]
+        if t.get("users_per_arm"):
+            f["users_per_arm"] = t["users_per_arm"]
+        if t.get("available_per_arm") is not None:
+            f["available_per_arm"] = t["available_per_arm"]
+        if not t.get("readout_date"):
+            f.pop("fits_deadline", None)
+        f["option"] = t["option"]
+        res.append(f)
+    return res
+
+
+# ====================================================================== deterministic columns
+def decision_metrics(cells: list[dict], money: dict) -> list[dict]:
+    blocks = {(o["ad_id"], o["scope_id"]): o for o in money.get("block_options", [])}
+    out = []
+    for x in cells:
+        if not x["eligible"]:
+            continue
+        p = dict(x["primary"])
+        s = {k: x["secondary"][k] for k in ("name", "value", "unit", "status", "operator", "limit", "meets_limit")}
+        row = {"ad_variant_id": x["ad_id"], "scope": {"scope_id": x["scope_id"]},
+               "spend_usd": x["spend_usd"], "qualifying_outcomes": x["qualifying_outcomes"],
+               "primary": p, "secondary": s}
+        if x["secondary"]["denominator"] is not None and x["secondary"]["numerator"] is not None:
+            row["secondary_counts"] = {"numerator": x["secondary"]["numerator"],
+                                       "denominator": x["secondary"]["denominator"]}
+        b = blocks.get((x["ad_id"], x["scope_id"]))
+        if b:
+            row["projection"] = {k: b[k] for k in ("price_usd", "projected_outcomes", "projected_net_value_usd")
+                                 if k in b}
+            row["projection"]["status"] = "projected"
+        if x["pending_settles_on"]:
+            row["pending_settles_on"] = x["pending_settles_on"][0]
+        out.append(row)
+    return out
+
+
+def _scope_desc(s):
+    return f"{s['region']}, {s['audience']}, {s['platform']} {s['channel']}, {s['device']}/{s['os']}, {s['language']}"
+
+
+def evidence_refs(ev: Evidence, case_id: str, cells: list[dict], money: dict, traps: list[dict],
+                  checks: list[dict]) -> list[dict]:
+    c = ev.case_context(case_id)
+    refs = [{"source_id": case_id, "detail": f"Budget ${c['budget']:g}, objective {c['objective']}, "
+             f"{c['sec_metric']} {c['sec_op']} {c['sec_limit']:g}%, evidence cutoff {c['as_of']}, "
+             f"decision deadline {c['deadline']}."}]
+    funded = {(a["ad_variant_id"], a["scope"]["scope_id"]) for a in money["allocations"]}
+    seen_scope = set()
+    for x in cells:
+        if not x["eligible"]:
+            continue
+        s = ev.s.scopes[x["scope_id"]]
+        if x["scope_id"] not in seen_scope:
+            seen_scope.add(x["scope_id"])
+            cap = f" Spend cap ${s['max_spend_usd']:g}." if s.get("max_spend_usd") is not None else ""
+            refs.append({"source_id": x["scope_id"], "detail": f"Eligible placement: {_scope_desc(s)}.{cap}"})
+        for o in x["outcome_reports"]:
+            if o["report_id"]:
+                det = (f"{x['ad_id']} in {x['region']}: {o['count']} qualifying outcomes ({o['delivery_id']})"
+                       if o["status"] == "confirmed" else
+                       f"{x['ad_id']} in {x['region']}: qualifying outcomes pending, expected {o['settles_on']}")
+                refs.append({"source_id": o["report_id"], "detail": det})
+        for sr in x["secondary_reports"]:
+            if sr.get("report_id"):
+                det = (f"{x['ad_id']} in {x['region']}: {sr['numerator']} of {sr['denominator']} "
+                       f"({c['sec_metric']}) over {sr['window_days']} days"
+                       if sr["status"] == "confirmed" else
+                       f"{x['ad_id']} in {x['region']}: {c['sec_metric']} pending, expected {sr.get('settles_on')}")
+                refs.append({"source_id": sr["report_id"], "detail": det})
+        lim = x["ad_limit"]
+        if lim.get("limit_id"):
+            cap = "no spend" if lim.get("max_spend_usd") == 0 else (
+                f"cap ${lim['max_spend_usd']:g}" if lim.get("max_spend_usd") is not None else "no cap")
+            refs.append({"source_id": lim["limit_id"],
+                         "detail": f"{x['ad_id']} in {x['scope_id']}: {cap} effective {lim.get('effective_on')}."
+                                   + (" " + lim["reason"][:160] if lim.get("reason") else "")})
+        if (x["ad_id"], x["scope_id"]) in funded:
+            for did in x["deliveries"]:
+                d = ev.s.deliveries[did]
+                refs.append({"source_id": did, "detail": f"{x['ad_id']} ran in {x['region']} on {d['delivery_date']}: "
+                             f"${d['spend_usd']:g} spent, {d['impressions']:,} impressions, {d['clicks']:,} clicks."})
+    for t in traps:
+        if t["trap"] == "ineligible_scope_looks_best":
+            refs.append({"source_id": t["scope_id"], "detail": f"Not eligible ({t['why_ineligible']}); "
+                         f"{t['ad_id']} result there is excluded."})
+        elif t["trap"] == "question_reference_delivery":
+            refs.append({"source_id": t["delivery_id"], "detail": f"Delivery named in the request: {t['ad_id']} in "
+                         f"{t['scope_id']} (eligible={bool(t['scope_eligible'])}, case {t['scope_case']})."})
+        elif t["trap"] == "outcome_report_after_cutoff":
+            refs.append({"source_id": t["report_id"], "detail": f"Published {t['reported_on']}, after the cutoff; "
+                         "not used."})
+    for cid in ev.comparisons_for_case(case_id):
+        refs.append({"source_id": cid, "detail": "Completed comparison used for the A/B finding."})
+    for k in checks:
+        if k.get("satisfies") is not None:
+            refs.append({"source_id": k.get("limit_id") or k["ad_id"],
+                         "detail": f"Creative check on {k['ad_id']}: {'meets' if k['satisfies'] else 'fails'} the "
+                                   f"placement requirement. {k.get('what_is_visible', '')}"[:300]})
+    out, seen = [], set()
+    for r in refs:
+        key = (r["source_id"], r["detail"])
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+# ====================================================================== dossier for the writer
+def _compact_cell(x):
+    s = x["secondary"]
+    return {"ad": x["ad_id"], "scope": x["scope_id"], "region": x["region"], "spend": x["spend_usd"],
+            "outcomes": x["qualifying_outcomes"], "primary": [x["primary"]["value"], x["primary"]["status"]],
+            "secondary": [s["value"], s["status"], f"{s['numerator']}/{s['denominator']}", s["meets_limit"]],
+            "cap": x["binding_cap_usd"], "pending_settles_on": x["pending_settles_on"] or None,
+            "ctr_pct": r2(100 * x["clicks"] / x["impressions"]) if x["impressions"] else None}
+
+
+def _creative(ev, ad_id, played=None):
+    from .media import CACHE
+    import hashlib
+    ad = ev.s.ads[ad_id]
+    d = {"ad": ad_id, "brand": ad["brand"], "copy": ad["ad_copy"], "cta": ad["cta"], "media": []}
+    for f in ev.s.media_files(ad):
+        cp = CACHE / f"{hashlib.sha256(f.encode()).hexdigest()[:16]}.json"
+        if cp.exists():
+            m = json.loads(cp.read_text())
+            m.pop("media_path", None)
+            d["media"].append({"file": f.rsplit("/", 1)[-1], **m})
+        else:
+            d["media"].append({"file": f.rsplit("/", 1)[-1], "description": "not inspected"})
+    if played:
+        d["played_windows"] = played
+    return d
+
+
+def dossier(ev, case_id, cells, money, terms, tests, traps, cfs, checks) -> dict:
+    c = ev.case_context(case_id)
+    b = ev.s.briefs.get(c["campaign_id"], {})
+    elig = [x for x in cells if x["eligible"]]
+    ads = sorted({x["ad_id"] for x in cells})
+    played, segs = {}, []
+    for x in cells:
+        for did in x["deliveries"]:
+            v = ev.video_segments(did)
+            if v.get("segments"):
+                played.setdefault(x["ad_id"], []).append({"delivery": did, "window": v.get("played_window")})
+                segs.append({"delivery": did, "ad": x["ad_id"], "eligible_scope": x["eligible"],
+                             "segments": [{k: sg[k] for k in ("segment_report_id", "timestamp", "retention_pct",
+                                                              "cta_per_100_playbacks")} for sg in v["segments"]]})
+    comps = []
+    for cid in ev.comparisons_for_case(case_id):
+        cm = ev.comparison(cid, case_id)
+        comps.append({"comparison_id": cid, "visible_at_cutoff": cm["visible_at_cutoff"],
+                      "design_flags": {k: v for k, v in cm["design_flags"].items() if v},
+                      "arm_summary": cm.get("arm_summary"),
+                      "arms": {arm: [{"delivery": m["delivery_id"], "ad": m["ad_id"], "scope": m["scope_id"],
+                                      "role": m["role"], "excluded_from_pool": m["excluded_from_pool"],
+                                      "changed_element": (m.get("changed_element") or "")[:400],
+                                      "held_fixed": (m.get("held_fixed") or "")[:300]} for m in mem]
+                               for arm, mem in cm["arms"].items()}})
+    return {
+        "case": {k: c[k] for k in ("case_id", "as_of", "deadline", "budget", "objective", "event", "outcome_value",
+                                   "incentive", "sec_metric", "sec_op", "sec_limit", "question")},
+        "brief": {"title": b.get("title"), "primary_metric": b.get("primary_metric"),
+                  "qualifying_outcome": (b.get("qualifying_outcome") or "")[:300]},
+        "eligible_cells": [_compact_cell(x) for x in elig],
+        "ineligible_cells": [{"ad": x["ad_id"], "scope": x["scope_id"], "region": x["region"],
+                              "outcomes": x["qualifying_outcomes"], "primary": x["primary"]["value"]}
+                             for x in cells if not x["eligible"]][:8],
+        "allocation": {"mode": money["mode"], "allocations": money["allocations"],
+                       "unallocated_budget_usd": money["unallocated_budget_usd"],
+                       "skipped": money.get("skipped", [])[:12], "block_options": money.get("block_options")},
+        "request_terms": {k: v for k, v in terms.items() if v},
+        "test_feasibility": tests,
+        "traps": [{k: v for k, v in t.items() if k not in ("reports",)} for t in traps][:25],
+        "what_would_change_the_plan": cfs[:10],
+        "creative_checks": checks,
+        "comparisons": comps,
+        "video_segments": segs[:6],
+        "creatives": [_creative(ev, a, played.get(a)) for a in ads][:8],
+    }
+
+
+SYSTEM = """You are the senior media planner at a marketing agency. Today's money split has ALREADY been
+computed and verified by the planning engine from evidence visible at the cutoff. Do not change it. Your job is
+to explain it and to write the creative and test parts of the plan.
+
+Return ONE JSON object with exactly these keys:
+Scope rule: include creative_recommendations only when the request asks about a creative, edit, opening, crop,
+copy, image, video, language, test or what to make/keep; include a proposed test only when the request asks for
+a test/comparison/next experiment or test_feasibility is present. Otherwise return [] for that key. Analyzed
+comparisons are always reported when one is listed in the dossier.
+"creative_recommendations": array of {"ad_variant_id": ad id or null for a new idea, "element": the creative
+   part (e.g. "video opening", "headline", "CTA", "image crop", "caption line"), "action": "keep"|"edit"|"make",
+   "proposed_change": what to do, "reference": exact timestamp (mm:ss–mm:ss from the start of the original
+   video), image detail or quoted line of copy, or null, "reason": the campaign evidence behind it,
+   "source_id": a segment/report/ad id that supports it or null}. 1-3 items. Prefer edits grounded in the
+   video segment engagement or the inspected creative. If the request asks for a new creative brief, include
+   scene, headline/copy and CTA in proposed_change.
+"comparisons": array. For each completed comparison in the dossier that is visible at the cutoff:
+   {"status": "analyzed", "comparison_id", "arms": [arm ids], "varied": [..], "held_fixed": [..], "finding":
+   2-3 sentences with each arm's pooled spend, outcomes, primary value and secondary counts/value, which arm met
+   the limit, and whether the change was isolated (only credit a single element if the design isolates it)}.
+   Then, when the request asks for a test or more evidence would change the plan, ONE proposed test:
+   {"status": "proposed", "comparison_id": null, "arms": [short names], "varied": [..], "held_fixed": [audience,
+   placement, offer, CTA, spend per arm ...], "decision_rule": which primary and secondary result would make
+   the client switch}. Do NOT add cost or timing fields; the engine attaches them.
+"rationale": 2-4 short sentences (under 90 words): what is funded and why, what was rejected and why (cite the trap: ineligible
+   scope, failed or pending secondary, superseded or late report, cap), and what would change the plan. Use
+   only numbers that appear in the dossier.
+"term_reading": your own reading of the request's numeric terms, as {"min_outcomes": int|null,
+   "per_arm_usd": number|null, "setup_fee_usd": number|null, "single_block": bool}.
+Style: write like a senior planner briefing a client. Use money as "$6.00 per order", rates as "12% (3 of 25)",
+dates as "Jun 8". Never mention the engine, greedy rules, cells or JSON field names. Name markets by region.
+Facts to respect: a comparison whose design_flags include isolated_single_change=true DID isolate one change, so
+the varied element may get the credit; if the flag is absent, say the arms differ in more than one way and judge
+only the full ads. Pooled arm results are in arm_summary. In creative recommendations, quote what is visible or
+said in the creative (from the creatives' media timeline, on-screen text or copy) at the cited timestamp, and
+use video segment engagement to choose the moment (highest cta_per_100_playbacks / retention). Timestamps must
+fall inside the window that played when played_windows are given.
+No markdown. Every number you write must come from the dossier."""
+
+
+def write(dossier_obj: dict, feedback: str | None = None) -> dict:
+    msgs = [{"role": "system", "content": SYSTEM},
+            {"role": "user", "content": "DOSSIER\n" + json.dumps(dossier_obj, ensure_ascii=False, default=str,
+                                                                  separators=(",", ":"))}]
+    if feedback:
+        msgs.append({"role": "user", "content": "Your previous answer failed verification:\n" + feedback +
+                     "\nReturn the corrected JSON object."})
+    return llm.chat(msgs, model=WRITER_MODEL, json_mode=True, temperature=0.2)
+
+
+# ====================================================================== verifier
+NUM = re.compile(r"(?<![\w.])\$?(\d+(?:,\d{3})*(?:\.\d+)?)%?")
+
+
+def _numbers(obj) -> set:
+    out = set()
+    for m in NUM.finditer(json.dumps(obj, default=str)):
+        v = float(m.group(1).replace(",", ""))
+        out.add(round(v, 2))
+    return out
+
+
+def verify(out: dict, d: dict) -> list[str]:
+    issues = []
+    for k in ("creative_recommendations", "comparisons", "rationale"):
+        if k not in out:
+            issues.append(f"missing key {k}")
+    if issues:
+        return issues
+    known = _numbers(d)
+    derived = set()
+    for a in known:
+        derived.update({round(a * 100, 2), round(a / 100, 2)})
+    text = out.get("rationale", "") + " " + " ".join(c.get("finding", "") for c in out.get("comparisons", []))
+    bad = []
+    for m in NUM.finditer(text):
+        v = round(float(m.group(1).replace(",", "")), 2)
+        if v in known or v in derived or v <= 10 and float(v).is_integer():
+            continue
+        if any(abs(v - k) <= 0.011 for k in known):
+            continue
+        bad.append(m.group(0))
+    if bad:
+        issues.append("numbers not found in the dossier: " + ", ".join(sorted(set(bad))[:8]))
+    ids = set(re.findall(r"(?:ad|scope|ab-test|arm|video-segment|outcome-report|secondary-report|ad-limit|delivery)"
+                         r"_\d+", json.dumps(d)))
+    for c in out.get("creative_recommendations", []):
+        if c.get("ad_variant_id") and c["ad_variant_id"] not in ids:
+            issues.append(f"unknown ad {c['ad_variant_id']}")
+    for c in out.get("comparisons", []):
+        if c.get("status") == "analyzed" and c.get("comparison_id") not in ids:
+            issues.append(f"unknown comparison {c.get('comparison_id')}")
+    return issues
+
+
+# ====================================================================== assemble
+def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, dict]:
+    c = ev.case_context(case_id)
+    cells = ev.cells(case_id)
+    terms = read_terms(ev, case_id, cells)
+    apply_signed_contribution(c, cells, terms)
+    checks = creative_checks(ev, case_id, cells, use_vlm=use_llm)
+    money = plan_money(ev, case_id, cells, terms, checks)
+    tests = plan_tests(terms, float(money["unallocated_budget_usd"]))
+    traps = detect(ev, case_id, cells, money)
+    cfs = counterfactuals(ev, case_id, cells, money)
+    d = dossier(ev, case_id, cells, money, terms, tests, traps, cfs, checks)
+    trace = {"case_id": case_id, "terms": terms, "checks": checks, "tests": tests,
+             "traps": [t["trap"] for t in traps], "llm": []}
+    written = {"creative_recommendations": [], "comparisons": [], "rationale": ""}
+    if use_llm:
+        try:
+            r = write(d)
+            written = r["json"]
+            trace["llm"].append({"cached": r["cached"], "usage": r["usage"]})
+            issues = verify(written, d)
+            if issues:
+                trace["verify_first"] = issues
+                r2_ = write(d, "; ".join(issues))
+                cand = r2_["json"]
+                trace["llm"].append({"cached": r2_["cached"], "usage": r2_["usage"]})
+                if len(verify(cand, d)) <= len(issues):
+                    written = cand
+            trace["verify_final"] = verify(written, d)
+        except Exception as e:
+            trace["llm_error"] = repr(e)[:400]
+            written = fallback_text(ev, case_id, cells, money, traps)
+    else:
+        written = fallback_text(ev, case_id, cells, money, traps)
+    comps = [x for x in written.get("comparisons", []) if isinstance(x, dict)]
+    for x in comps:
+        for k in ("arms", "varied", "held_fixed"):
+            v = x.get(k)
+            x[k] = [str(i) for i in v] if isinstance(v, list) else ([str(v)] if v else [])
+        for k in ("estimated_cost_usd", "available_for_test_usd", "fits_budget", "fits_deadline"):
+            x.pop(k, None)
+    if tests:
+        props = [x for x in comps if x.get("status") == "proposed"]
+        if not props:
+            props = [{"status": "proposed", "comparison_id": None, "arms": ["current version", "edited version"],
+                      "varied": ["the single creative element named in the request"],
+                      "held_fixed": ["audience", "placement", "offer", "CTA", "spend per arm"],
+                      "decision_rule": f"Switch if the edit improves {c['objective']} and "
+                                       f"{c['sec_metric']} stays {c['sec_op']} {c['sec_limit']:g}%."}]
+            comps.append(props[0])
+        main = {k: v for k, v in tests[0].items() if k != "option"}
+        props[0].update(main)
+        if len(tests) > 1:
+            props[0]["options"] = tests
+    recs = []
+    for x in written.get("creative_recommendations", []) or []:
+        if isinstance(x, dict) and x.get("proposed_change"):
+            recs.append({k: x.get(k) for k in ("ad_variant_id", "element", "action", "proposed_change", "reference",
+                                               "reason", "source_id")})
+    trace["term_reading_llm"] = written.get("term_reading")
+    row = {
+        "case_id": case_id,
+        "allocations_json": money["allocations"],
+        "unallocated_budget_usd": money["unallocated_budget_usd"],
+        "decision_metrics_json": decision_metrics(cells, money),
+        "creative_recommendations_json": recs,
+        "comparisons_json": comps,
+        "evidence_refs_json": evidence_refs(ev, case_id, cells, money, traps, checks),
+        "rationale": (written.get("rationale") or "").strip(),
+    }
+    trace["dossier_chars"] = len(json.dumps(d, default=str))
+    return row, trace
+
+
+def fallback_text(ev, case_id, cells, money, traps) -> dict:
+    c = ev.case_context(case_id)
+    parts = []
+    for a in money["allocations"]:
+        x = next(y for y in cells if y["ad_id"] == a["ad_variant_id"] and y["scope_id"] == a["scope"]["scope_id"])
+        parts.append(f"Fund {x['ad_id']} in {x['region']} with ${a['allocation_usd']:g} "
+                     f"({c['objective']} {x['primary']['value']}, {c['sec_metric']} {x['secondary']['value']}% "
+                     f"{c['sec_op']} {c['sec_limit']:g}%).")
+    if not parts:
+        parts.append("No eligible option passes the limits with confirmed evidence, so the budget stays unallocated.")
+    parts.append(f"${money['unallocated_budget_usd']:g} stays unallocated.")
+    return {"creative_recommendations": [], "comparisons": [], "rationale": " ".join(parts)}

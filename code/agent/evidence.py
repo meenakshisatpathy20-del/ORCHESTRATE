@@ -286,7 +286,7 @@ class Evidence:
             "attachment_changed": "attachment changed" in texts,
             "added_opening_line": "added an opening line" in texts or "caption adds" in texts,
         }
-        flags["isolated_single_change"] = flags["added_opening_line"] and not any(
+        flags["isolated_single_change"] = not any(
             flags[k] for k in ("cta_changed", "language_changed", "edition_or_destination_changed",
                                "multiple_image_changes", "presentation_or_window"))
         spends = [v["spend_usd"] for v in summary.values()]

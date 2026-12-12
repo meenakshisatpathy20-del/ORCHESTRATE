@@ -131,11 +131,13 @@ def test_feasibility(*, per_arm_usd: float, arms: int = 2, setup_fee_usd: float 
     if users_per_arm and available_per_arm is not None:
         out["enough_sample"] = available_per_arm >= users_per_arm
     if start_date and users_per_arm and per_day_per_arm:
+        # Dataset rule: the start date is day zero; add full delivery days, then full review days.
         days = math.ceil(users_per_arm / per_day_per_arm)
-        last_delivery = date.fromisoformat(start_date) + timedelta(days=days - 1)
+        last_delivery = date.fromisoformat(start_date) + timedelta(days=days)
         result = last_delivery + timedelta(days=settle_days)
-        out.update(delivery_days=days, last_delivery_date=last_delivery.isoformat(),
+        out.update(delivery_days=days, review_days=settle_days, start_date=start_date,
                    result_date=result.isoformat())
         if readout_date:
+            out["result_needed_by"] = readout_date
             out["fits_deadline"] = result.isoformat() <= readout_date
     return out
