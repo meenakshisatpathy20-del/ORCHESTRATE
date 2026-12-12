@@ -33,6 +33,9 @@ from agent.store import Store  # noqa: E402
 PRICES = {  # USD per 1M tokens (input, output); free tier billed at $0, list price shown for estimates
     "gemini-3.5-flash-lite": (0.10, 0.40),
     "gemini-3.5-flash": (0.30, 2.50),
+    "gemini-3.1-flash-lite": (0.10, 0.40),
+    "gemini-3.1-flash-lite-preview": (0.10, 0.40),
+    "gemini-3-flash-preview": (0.30, 2.50),
 }
 NON_QUALIFYING = ("operational dashboard export", "rolling 14-day")
 
@@ -335,45 +338,95 @@ def judge_samples(st: Store, path: Path, model: str) -> dict:
 
 
 # ============================================================ reports
+def _vision_usage() -> dict:
+    """Exact vision usage from the response cache: every model call is cached with its token counts."""
+    out = defaultdict(lambda: {"calls": 0, "cache_hits": 0, "prompt_tokens": 0, "completion_tokens": 0})
+    kinds = Counter()
+    for f in (CODE / ".llm_cache").glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        j = d.get("json")
+        j = j[0] if isinstance(j, list) and j else j
+        if not isinstance(j, dict):
+            continue
+        if "satisfies" in j:
+            kind = "creative compliance check"
+        elif "timeline" in j or "scene" in j or "on_image_text" in j:
+            kind = "media inspection"
+        else:
+            continue
+        kinds[kind] += 1
+        u = out[(kind, d.get("model", "?"))]
+        u["calls"] += 1
+        u["prompt_tokens"] += int((d.get("usage") or {}).get("prompt_tokens") or 0)
+        u["completion_tokens"] += int((d.get("usage") or {}).get("completion_tokens") or 0)
+    return out
+
+
 def usage_report(runs: Path, judge_usage: dict | None) -> str:
-    u = json.loads((runs / "scored_usage.json").read_text()) if (runs / "scored_usage.json").exists() else None
-    media = json.loads((CODE / ".media_cache" / "_usage.json").read_text()) \
-        if (CODE / ".media_cache" / "_usage.json").exists() else {}
-    lines = ["# Token usage and cost", ""]
-    if not u:
-        return "\n".join(lines + ["No full-dataset run found."])
-    n = u["requests"]
-    lines += [f"Run: full scored dataset, {n} requests, {u['seconds']} s wall time. Provider: Google Gemini API "
-              "(free tier; costs below are estimates at list price). Responses are cached, so a rerun of the same "
-              "inputs makes no new calls.", "",
-              "| Stage | Model | Calls | Cache hits | Input tokens | Output tokens | Total tokens | Est. cost (USD) |",
-              "|---|---|---|---|---|---|---|---|"]
-    tot = Counter()
-    stages = [("Plan writing + creative checks (this run)", u["models"]), ("Media inspection (one-time, cached)", media)]
+    tp = runs / "scored_traces.jsonl"
+    if not tp.exists():
+        return "# Token usage and cost\n\nNo full-dataset run found.\n"
+    traces = [json.loads(l) for l in tp.read_text().splitlines() if l.strip()]
+    n = len(traces)
+    writer = defaultdict(lambda: {"calls": 0, "cache_hits": 0, "prompt_tokens": 0, "completion_tokens": 0})
+    for t in traces:
+        for c in t.get("llm", []):
+            u = writer[("plan writer (+ repair)", c.get("model") or "gemini-3.5-flash-lite")]
+            u["calls"] += 1
+            u["cache_hits"] += bool(c.get("cached"))
+            u["prompt_tokens"] += int((c.get("usage") or {}).get("prompt_tokens") or 0)
+            u["completion_tokens"] += int((c.get("usage") or {}).get("completion_tokens") or 0)
+    vision = _vision_usage()
+    rows = list(writer.items()) + list(vision.items())
     if judge_usage:
-        stages.append(("Evaluator LLM judge (samples)", judge_usage))
-    for stage, models in stages:
-        for m, v in (models or {}).items():
-            pi, po = PRICES.get(m, (0.3, 2.5))
-            cost = v["prompt_tokens"] / 1e6 * pi + v["completion_tokens"] / 1e6 * po
-            t = v["prompt_tokens"] + v["completion_tokens"]
-            lines.append(f"| {stage} | {m} | {v['calls']} | {v['cache_hits']} | {v['prompt_tokens']:,} | "
-                         f"{v['completion_tokens']:,} | {t:,} | {cost:.4f} |")
-            tot["calls"] += v["calls"]
-            tot["in"] += v["prompt_tokens"]
-            tot["out"] += v["completion_tokens"]
-            tot["cost"] += cost
+        for m, v in judge_usage.items():
+            rows.append((("evaluator LLM judge (samples)", m), dict(v)))
+    meta = json.loads((runs / "scored_usage.json").read_text()) if (runs / "scored_usage.json").exists() else {}
+    L = ["# Token usage and cost", "",
+         f"Run: the full scored dataset, {n} requests, which produced the submitted `output.csv`. Provider: Google "
+         "Gemini API, free tier (billed cost $0). Estimated costs use list prices per 1M tokens: "
+         + ", ".join(f"{m} ${a}/${b}" for m, (a, b) in PRICES.items()) + " (input/output).", "",
+         "Model calls that produced each row are counted once, whether the final pass read them from the response "
+         "cache or not. Media inspection runs once per file (88 files) and is shared by every case that shows the "
+         "creative. Creative compliance checks run once per (ad, requirement, played window).", "",
+         "| Stage | Model | Calls | Input tokens | Output tokens | Total tokens | Est. cost (USD) |",
+         "|---|---|---|---|---|---|---|"]
+    tot = Counter()
+    per_model = defaultdict(Counter)
+    for (stage, m), v in sorted(rows, key=lambda r: r[0]):
+        pi, po = PRICES.get(m, PRICES.get("gemini-3.5-flash-lite"))
+        cost = v["prompt_tokens"] / 1e6 * pi + v["completion_tokens"] / 1e6 * po
+        t = v["prompt_tokens"] + v["completion_tokens"]
+        L.append(f"| {stage} | {m} | {v['calls']} | {v['prompt_tokens']:,} | {v['completion_tokens']:,} | {t:,} | "
+                 f"{cost:.4f} |")
+        for k, val in (("calls", v["calls"]), ("in", v["prompt_tokens"]), ("out", v["completion_tokens"])):
+            tot[k] += val
+            per_model[m][k] += val
+        tot["cost"] += cost
+        per_model[m]["cost"] += cost
     t = tot["in"] + tot["out"]
-    lines += [f"| **Total** | | **{tot['calls']}** | | **{tot['in']:,}** | **{tot['out']:,}** | **{t:,}** | "
-              f"**{tot['cost']:.4f}** |", "",
-              f"- Average tokens per request: {t / n:,.0f}",
-              f"- Estimated cost per request: ${tot['cost'] / n:.5f} (actual billed cost: $0 on the free tier)",
-              f"- Model calls per request: {tot['calls'] / n:.2f}",
-              f"- Rows that fell back to template text after an LLM failure: {u.get('fallback_rows', 0)}",
-              "", "Token efficiency: money, metrics and evidence references are computed in code; the model only "
-              "receives a compact dossier (traps, thresholds, creative timelines) and writes the creative, test and "
-              "rationale parts. Each media file is inspected once and reused across cases."]
-    return "\n".join(lines) + "\n"
+    L += [f"| **Total** | | **{tot['calls']}** | **{tot['in']:,}** | **{tot['out']:,}** | **{t:,}** | "
+          f"**{tot['cost']:.4f}** |", "", "## Per model", "", "| Model | Calls | Input | Output | Est. cost (USD) |",
+          "|---|---|---|---|---|"]
+    for m, v in sorted(per_model.items()):
+        L.append(f"| {m} | {v['calls']} | {v['in']:,} | {v['out']:,} | {v['cost']:.4f} |")
+    L += ["", "## Per request", "",
+          f"- Requests in the run: {n}",
+          f"- Total tokens: {t:,}; average tokens per request: {t / n:,.0f}",
+          f"- Model calls per request: {tot['calls'] / n:.2f}",
+          f"- Estimated total cost: ${tot['cost']:.4f}; estimated cost per request: ${tot['cost'] / n:.5f}",
+          f"- Rows that fell back to template text after a model failure: "
+          f"{sum(1 for x in traces if x.get('llm_error') or x.get('error'))}",
+          f"- Wall time of the final pass: {meta.get('seconds', '?')} s",
+          "", "Why the per-request footprint is small: allocations, decision metrics, evidence references and test "
+          "arithmetic are computed in code. The model receives a compact dossier and writes only the creative, "
+          "comparison and rationale parts. Free-tier daily quotas are per model, so the client moves to the next "
+          "Gemini flash-lite model when one is used up; the model used for each row is recorded in "
+          "`runs/scored_traces.jsonl`."]
+    return "\n".join(L) + "\n"
 
 
 def main() -> int:

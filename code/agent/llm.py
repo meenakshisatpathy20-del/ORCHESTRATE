@@ -21,8 +21,8 @@ from pathlib import Path
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
 DEFAULT_MODEL = os.environ.get("LLM_MODEL", "gemini-3.5-flash")
 # Free-tier daily quotas are per model; when one is exhausted, the same request moves to the next model.
-FALLBACKS = [m for m in os.environ.get("LLM_FALLBACKS", "gemini-3.1-flash-lite,gemini-3.1-flash-lite-preview,gemini-3-flash-preview,"
-                                       "gemini-3.5-flash").split(",") if m]
+FALLBACKS = [m for m in os.environ.get("LLM_FALLBACKS", "gemini-3.1-flash-lite,gemma-4-26b-a4b-it,gemma-4-31b-it,"
+                                       "gemini-3-flash-preview,gemini-3.5-flash").split(",") if m]
 _EXHAUSTED: set = set()
 CACHE_DIR = Path(os.environ.get("LLM_CACHE_DIR", Path(__file__).resolve().parent.parent / ".llm_cache"))
 
@@ -76,7 +76,7 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
     cpath = CACHE_DIR / f"{key}.json"
     if cpath.exists():
         out = json.loads(cpath.read_text())
-        _record(model, out.get("usage"), True)
+        _record(out.get("model", model), out.get("usage"), True)
         out["cached"] = True
         return out
 
@@ -99,14 +99,17 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
                 used = m
                 break
             except urllib.error.HTTPError as e:
-                raw = e.read()[:600].decode("utf-8", "replace")
+                raw = e.read()[:4000].decode("utf-8", "replace")
                 last_err = f"{m} HTTP {e.code}: {raw}"
-                if e.code == 429 and "quota" in raw.lower() and "per minute" not in raw.lower() \
-                        and "perminute" not in raw.lower().replace(" ", ""):
+                low = raw.lower()
+                if e.code == 429 and ("per day" in low or "perday" in low.replace(" ", "")
+                                      or ("quota" in low and "per minute" not in low and "perminute" not in low)):
                     with _lock:
                         _EXHAUSTED.add(m)          # daily quota gone: move to the next model
                     if os.environ.get("LLM_VERBOSE"):
                         print(f"[llm] {m} daily quota exhausted, falling back", flush=True)
+                    break
+                if e.code == 503 and attempt >= 1:   # overloaded: try the next model instead of waiting
                     break
                 if e.code in (429, 500, 502, 503, 504):
                     if os.environ.get("LLM_VERBOSE"):
@@ -129,7 +132,8 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
         raise RuntimeError(f"LLM call failed on all models: {last_err}")
     model = used
 
-    text = resp["choices"][0]["message"].get("content") or ""
+    import re as _re
+    text = _re.sub(r"<thought>.*?</thought>", "", resp["choices"][0]["message"].get("content") or "", flags=_re.S).strip()
     out = {"text": text, "usage": resp.get("usage", {}), "model": model}
     if json_mode:
         out["json"] = parse_json(text)
@@ -140,7 +144,8 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
 
 
 def parse_json(text: str):
-    t = text.strip()
+    import re as _re
+    t = _re.sub(r"<thought>.*?</thought>", "", text, flags=_re.S).strip()
     if t.startswith("```"):
         t = t.split("\n", 1)[1] if "\n" in t else t
         t = t.rsplit("```", 1)[0]

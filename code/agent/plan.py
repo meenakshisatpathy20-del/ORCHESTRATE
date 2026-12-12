@@ -745,13 +745,13 @@ def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, d
         try:
             r = write(d)
             written = r["json"]
-            trace["llm"].append({"cached": r["cached"], "usage": r["usage"]})
+            trace["llm"].append({"model": r.get("model"), "cached": r["cached"], "usage": r["usage"]})
             issues = verify(written, d)
             if issues:
                 trace["verify_first"] = issues
                 r2_ = write(d, "; ".join(issues))
                 cand = r2_["json"]
-                trace["llm"].append({"cached": r2_["cached"], "usage": r2_["usage"]})
+                trace["llm"].append({"model": r2_.get("model"), "cached": r2_["cached"], "usage": r2_["usage"]})
                 if len(verify(cand, d)) <= len(issues):
                     written = cand
             trace["verify_final"] = verify(written, d)
