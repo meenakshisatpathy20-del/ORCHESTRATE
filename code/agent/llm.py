@@ -1,0 +1,118 @@
+"""Minimal provider-agnostic LLM client (OpenAI-compatible chat API).
+
+Default provider: Google Gemini free tier via its OpenAI-compatible endpoint.
+- Key comes from GEMINI_API_KEY (or is injected by a proxy; any placeholder works then).
+- Every response is cached on disk by a hash of (model, messages, params) so reruns are free
+  and deterministic.
+- Usage (calls, tokens, cache hits) is recorded for evaluation/usage_report.md.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BASE_URL = os.environ.get("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+DEFAULT_MODEL = os.environ.get("LLM_MODEL", "gemini-3.5-flash")
+CACHE_DIR = Path(os.environ.get("LLM_CACHE_DIR", Path(__file__).resolve().parent.parent / ".llm_cache"))
+
+_lock = threading.Lock()
+USAGE: dict[str, dict] = {}
+
+
+def _record(model, usage, cached):
+    with _lock:
+        u = USAGE.setdefault(model, {"calls": 0, "cache_hits": 0, "prompt_tokens": 0, "completion_tokens": 0})
+        if cached:
+            u["cache_hits"] += 1
+            return
+        u["calls"] += 1
+        u["prompt_tokens"] += int((usage or {}).get("prompt_tokens") or 0)
+        u["completion_tokens"] += int((usage or {}).get("completion_tokens") or 0)
+
+
+def image_part(path: str | Path, mime: str | None = None) -> dict:
+    p = Path(path)
+    mime = mime or {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}.get(
+        p.suffix.lower().lstrip("."), "image/jpeg")
+    b64 = base64.b64encode(p.read_bytes()).decode()
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+
+
+def chat(messages: list[dict], model: str | None = None, json_mode: bool = False, temperature: float = 0.0,
+         max_tokens: int | None = None, retries: int = 6, timeout: int = 180) -> dict:
+    """Return {"text", "json" (if json_mode), "usage", "cached", "model"}."""
+    model = model or DEFAULT_MODEL
+    body = {"model": model, "messages": messages, "temperature": temperature}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    if max_tokens:
+        body["max_tokens"] = max_tokens
+    key = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cpath = CACHE_DIR / f"{key}.json"
+    if cpath.exists():
+        out = json.loads(cpath.read_text())
+        _record(model, out.get("usage"), True)
+        out["cached"] = True
+        return out
+
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("LLM_API_KEY") or "proxy-injected"
+    req_data = json.dumps(body).encode()
+    delay = 4.0
+    last_err = None
+    for attempt in range(retries):
+        req = urllib.request.Request(f"{BASE_URL}/chat/completions", data=req_data, method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": f"Bearer {api_key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                resp = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            last_err = f"HTTP {e.code}: {e.read()[:400]!r}"
+            if e.code in (429, 500, 502, 503, 504):
+                time.sleep(delay)
+                delay = min(delay * 2, 90)
+                continue
+            raise RuntimeError(last_err) from None
+        except (urllib.error.URLError, TimeoutError) as e:
+            last_err = repr(e)
+            time.sleep(delay)
+            delay = min(delay * 2, 90)
+    else:
+        raise RuntimeError(f"LLM call failed after {retries} attempts: {last_err}")
+
+    text = resp["choices"][0]["message"].get("content") or ""
+    out = {"text": text, "usage": resp.get("usage", {}), "model": model}
+    if json_mode:
+        out["json"] = parse_json(text)
+    cpath.write_text(json.dumps(out))
+    _record(model, out["usage"], False)
+    out["cached"] = False
+    return out
+
+
+def parse_json(text: str):
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.split("\n", 1)[1] if "\n" in t else t
+        t = t.rsplit("```", 1)[0]
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        s, e = t.find("{"), t.rfind("}")
+        if s >= 0 and e > s:
+            return json.loads(t[s:e + 1])
+        raise
+
+
+def usage_summary() -> dict:
+    with _lock:
+        return json.loads(json.dumps(USAGE))
