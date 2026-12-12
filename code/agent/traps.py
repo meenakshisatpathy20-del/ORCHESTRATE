@@ -99,6 +99,12 @@ def detect(ev: Evidence, case_id: str, cells: list[dict], alloc: dict) -> list[d
                       "ad_source": ad["ad_source"], "brand": ad["brand"], "scope_id": dl["scope_id"],
                       "scope_case": s["case_id"], "scope_eligible": s["eligible"],
                       "delivery_date": dl["delivery_date"], "spend_usd": dl["spend_usd"],
+                      "impressions": dl["impressions"], "clicks": dl["clicks"],
+                      "interactions": dl.get("interactions"),
+                      "ctr_pct": round(100 * dl["clicks"] / dl["impressions"], 2) if dl["impressions"] else None,
+                      "interactions_per_100_impressions": round(100 * dl["interactions"] / dl["impressions"], 2)
+                      if dl.get("interactions") is not None and dl["impressions"] else None,
+                      "copy": ad.get("ad_copy"), "cta": ad.get("cta"),
                       "reports": [f for f in ev.funnel_at(did, c["as_of"])]
                       + [o for o in (ev.outcome_at(did, c["event"], c["as_of"]),) if o["report_id"]]})
     # 8. A/B design issues

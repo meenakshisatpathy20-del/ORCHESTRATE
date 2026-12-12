@@ -12,7 +12,7 @@ Evaluator: `code/evaluation/main.py`. It re-derives the evidence from the raw ta
 
 - Allocation exact match: 37/37
 - Decision metric primary value match: 270/270; secondary limit check match: 270/270
-- Evidence source recall: 712/752
+- Evidence source recall: 744/752
 - Analyzed comparison recall: 2/2
 - Agreement on whether to propose a test: 37/37; on whether to recommend a creative change: 37/37
 

@@ -29,7 +29,9 @@ ASKS_TEST_OR_CREATIVE = re.compile(
     r"\b(propos\w*|design(?!ated)\w*|sketch\w*|draft\w* a (controlled )?test|recommend a (single )?\w* ?edit|"
     r"write a testable|test next|next test|follow-up test|what to test|test a cut|opening edit|new creative|"
     r"creative brief|copy experiment|controlled (next )?test|useful next test|how would you test|single creative edit|"
-    r"borrow that angle|next edit|a test for|an? (?:A/B|text-only A/B) test|comparison that tests|test (?:plan|idea))",
+    r"borrow that angle|next edit|a test for|an? (?:A/B|text-only A/B) test|comparison that tests|test (?:plan|idea)|"
+    r"suggest (?:one|an?|a single) (?:idea|edit|change|test|creative)|idea from the peer|engagement target|"
+    r"recommend a comparison|what to make|new (?:ad|creative|cut|version)|creative test|next creative)",
     re.I)
 WORDNUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7}
 MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july", "august",
@@ -265,7 +267,8 @@ def _scope_desc(s):
 
 
 def evidence_refs(ev: Evidence, case_id: str, cells: list[dict], money: dict, traps: list[dict],
-                  checks: list[dict]) -> list[dict]:
+                  checks: list[dict], recs: list[dict] | None = None, hints: list[dict] | None = None,
+                  comps: list[dict] | None = None) -> list[dict]:
     c = ev.case_context(case_id)
     refs = [{"source_id": case_id, "detail": f"Budget ${c['budget']:g}, objective {c['objective']}, "
              f"{c['sec_metric']} {c['sec_op']} {c['sec_limit']:g}%, evidence cutoff {c['as_of']}, "
@@ -300,7 +303,7 @@ def evidence_refs(ev: Evidence, case_id: str, cells: list[dict], money: dict, tr
             refs.append({"source_id": lim["limit_id"],
                          "detail": f"{x['ad_id']} in {x['scope_id']}: {cap} effective {lim.get('effective_on')}."
                                    + (" " + lim["reason"][:160] if lim.get("reason") else "")})
-        if (x["ad_id"], x["scope_id"]) in funded:
+        if True:  # every decision-relevant eligible cell: funded and rejected alike
             for did in x["deliveries"]:
                 d = ev.s.deliveries[did]
                 refs.append({"source_id": did, "detail": f"{x['ad_id']} ran in {x['region']} on {d['delivery_date']}: "
@@ -322,6 +325,53 @@ def evidence_refs(ev: Evidence, case_id: str, cells: list[dict], money: dict, tr
             refs.append({"source_id": k.get("limit_id") or k["ad_id"],
                          "detail": f"Creative check on {k['ad_id']}: {'meets' if k['satisfies'] else 'fails'} the "
                                    f"placement requirement. {k.get('what_is_visible', '')}"[:300]})
+    # creatives: ads whose copy/creative is discussed, the segments behind a creative call, peers named
+    recs = recs or []
+    q = c["question"].lower()
+    creative_q = bool(re.search(r"copy|wording|creative|image|video|still|render|crop|caption|headline|cta|opening|"
+                                r"cut|footage|frame|sentence|message|language|peer|competitor", q))
+    ad_ids = []
+    for r in recs:
+        if r.get("ad_variant_id"):
+            ad_ids.append(r["ad_variant_id"])
+    if creative_q:
+        ad_ids += [a["ad_variant_id"] for a in money["allocations"]]
+        ad_ids += [k["ad_id"] for k in checks]
+    for cm in comps or []:
+        if cm.get("status") == "proposed":
+            ad_ids += re.findall(r"ad_\d+", json.dumps(cm))
+    for ad in dict.fromkeys(ad_ids):
+        if ad in ev.s.ads:
+            a = ev.s.ads[ad]
+            refs.append({"source_id": ad, "detail": f"{a['brand']} ad copy \"{(a['ad_copy'] or '')[:120]}\", "
+                                                   f"CTA \"{a['cta']}\", linked creative {', '.join(f.rsplit('/', 1)[-1] for f in ev.s.media_files(a))[:120]}."})
+    seg_ids = {r.get("source_id") for r in recs if str(r.get("source_id") or "").startswith("video-segment_")}
+    for h in hints or []:
+        if creative_q or any(r.get("ad_variant_id") == h["ad"] for r in recs):
+            seg_ids |= {h["best_cta_segment"]["id"], h["opening_segment"]["id"]}
+    for h in hints or []:
+        v = ev.video_segments(h["delivery"])
+        for sg in v.get("segments", []):
+            if sg["segment_report_id"] in seg_ids:
+                refs.append({"source_id": sg["segment_report_id"],
+                             "detail": f"{h['ad']} {sg['timestamp']} in {h['delivery']}: {sg['playbacks_at_start']} "
+                                       f"playbacks at start, {sg['playbacks_at_end']} at end, {sg['cta_clicks']} CTA "
+                                       f"clicks ({sg['cta_per_100_playbacks']} per 100 playbacks)."})
+                seg_ids.discard(sg["segment_report_id"])
+    if re.search(r"peer|competitor|borrow|similar compan|benchmark|other brand", q):
+        pads = []
+        for p_ in ev.peers(c["campaign_id"], c["as_of"]):
+            if p_["ad_id"] not in pads:
+                pads.append(p_["ad_id"])
+                a = ev.s.ads[p_["ad_id"]]
+                refs.append({"source_id": p_["ad_id"], "detail": f"Peer {a['brand']} creative: "
+                             f"\"{(a['ad_copy'] or '')[:120]}\" (benchmark only)."})
+            refs.append({"source_id": p_["delivery_id"], "detail": f"Peer {p_['brand']} delivery in "
+                         f"{p_['scope']['region']} on {p_['delivery_date']}: ${p_['spend_usd']:g} spent, "
+                         f"{p_['impressions']:,} impressions, {p_['clicks']:,} clicks; not a client placement."})
+            for o in p_["reports"][:3]:
+                refs.append({"source_id": o["report_id"], "detail": f"Peer {p_['brand']} {o['event']}: "
+                             f"{o['count']} ({o['stage']})."})
     out, seen = [], set()
     for r in refs:
         key = (r["source_id"], r["detail"])
@@ -332,9 +382,44 @@ def evidence_refs(ev: Evidence, case_id: str, cells: list[dict], money: dict, tr
 
 
 # ====================================================================== dossier for the writer
-def _compact_cell(x):
+def derived(x, c) -> dict:
+    """Arithmetic a request may ask for, computed once so the writer never has to calculate."""
+    from .allocator import max_failures_tolerated, stress
     s = x["secondary"]
-    return {"ad": x["ad_id"], "scope": x["scope_id"], "region": x["region"], "spend": x["spend_usd"],
+    d = {}
+    if x["qualifying_outcomes"] is not None and x["spend_usd"]:
+        d["outcomes_per_100_usd"] = r2(100 * x["qualifying_outcomes"] / x["spend_usd"])
+        if c.get("outcome_value") is not None or x.get("contribution_per_outcome") is not None:
+            d["net_value_per_dollar"] = r2((x["primary"]["value"] or 0) / x["spend_usd"])
+    if s["value"] is not None and s["limit"] is not None:
+        d["gap_to_limit_pp"] = r2(s["value"] - s["limit"])
+    if s["denominator"]:
+        tol = max_failures_tolerated(s["denominator"], s["limit"], s["operator"])
+        if s["operator"] == "<=":
+            d["max_bad_tolerated"] = f"{tol} of {s['denominator']}"
+            st = stress(s["numerator"], s["denominator"], 1, s["limit"], "<=") if s["numerator"] is not None else None
+            if st:
+                d["if_one_more_bad"] = f"{st['numerator']} of {st['denominator']} = {st['rate_pct']}% " \
+                                       f"({'still passes' if st['meets_limit'] else 'fails'})"
+        else:
+            need = s["denominator"] - tol
+            d["min_good_needed"] = f"{need} of {s['denominator']}"
+            if s["numerator"] is not None and s["numerator"] > 0:
+                v = r2(100 * (s["numerator"] - 1) / s["denominator"])
+                d["if_one_fewer_good"] = f"{s['numerator'] - 1} of {s['denominator']} = {v}% " \
+                                         f"({'still passes' if v >= s['limit'] - 1e-9 else 'fails'})"
+    starts = [f for f in x.get("funnel", []) if not f.get("decoy") and f.get("count")]
+    for f in starts[:2]:
+        if x["qualifying_outcomes"] is not None and f["count"]:
+            d[f"share_of_{f['event']}_reaching_outcome_pct"] = r2(100 * x["qualifying_outcomes"] / f["count"])
+    if x["impressions"]:
+        d["ctr_pct"] = r2(100 * x["clicks"] / x["impressions"])
+    return d
+
+
+def _compact_cell(x, c=None):
+    s = x["secondary"]
+    return {"derived": derived(x, c or {}),"ad": x["ad_id"], "scope": x["scope_id"], "region": x["region"], "spend": x["spend_usd"],
             "outcomes": x["qualifying_outcomes"], "primary": [x["primary"]["value"], x["primary"]["status"]],
             "secondary": [s["value"], s["status"], f"{s['numerator']}/{s['denominator']}", s["meets_limit"]],
             "cap": x["binding_cap_usd"], "pending_settles_on": x["pending_settles_on"] or None,
@@ -440,7 +525,8 @@ def plan_facts(ev, case_id, cells, money, tests) -> list[str]:
                        and k["scope_id"] == x["scope_id"]), None)
             why = sk or "lower efficiency than the funded options, and the budget or caps ran out"
         facts.append(f"NOT FUNDED: {x['ad_id']} in {x['region']} ({x['scope_id']}): {why}.")
-    facts.append(f"UNALLOCATED: ${money['unallocated_budget_usd']:g} of ${c['budget']:g}.")
+    tot = sum(a["allocation_usd"] for a in money["allocations"])
+    facts.append(f"TOTAL FUNDED: ${tot:g}. UNALLOCATED: ${money['unallocated_budget_usd']:g} of ${c['budget']:g}.")
     for t in tests:
         if "available_for_test_usd" in t:
             room = r2(t["available_for_test_usd"] - t["estimated_cost_usd"])
@@ -480,14 +566,14 @@ def dossier(ev, case_id, cells, money, terms, tests, traps, cfs, checks) -> dict
                                       "changed_element": (m.get("changed_element") or "")[:400],
                                       "held_fixed": (m.get("held_fixed") or "")[:300]} for m in mem]
                                for arm, mem in cm["arms"].items()}})
-    return {
+    out = {
         "plan_facts": plan_facts(ev, case_id, cells, money, tests),
         "request_asks_for_test_or_creative": bool(ASKS_TEST_OR_CREATIVE.search(c["question"])) or bool(tests),
         "case": {k: c[k] for k in ("case_id", "as_of", "deadline", "budget", "objective", "event", "outcome_value",
                                    "incentive", "sec_metric", "sec_op", "sec_limit", "question")},
         "brief": {"title": b.get("title"), "primary_metric": b.get("primary_metric"),
                   "qualifying_outcome": (b.get("qualifying_outcome") or "")[:300]},
-        "eligible_cells": [_compact_cell(x) for x in elig],
+        "eligible_cells": [_compact_cell(x, c) for x in elig],
         "ineligible_cells": [{"ad": x["ad_id"], "scope": x["scope_id"], "region": x["region"],
                               "outcomes": x["qualifying_outcomes"], "primary": x["primary"]["value"]}
                              for x in cells if not x["eligible"]][:8],
@@ -502,8 +588,21 @@ def dossier(ev, case_id, cells, money, terms, tests, traps, cfs, checks) -> dict
         "comparisons": comps,
         "video_segments": segs[:6],
         "creative_hints": creative_hints(ev, cells),
+
         "creatives": [_creative(ev, a, played.get(a)) for a in ads][:8],
     }
+    if re.search(r"peer|competitor|borrow|similar compan|benchmark|other brand", c["question"], re.I):
+        out["peer_note"] = ("Peer ads are other brands: use them only as creative ideas or a benchmark, say whether "
+                            "goal, audience and measurement window are comparable, and never fund them.")
+        out["peers"] = [{"ad": p_["ad_id"], "brand": p_["brand"], "delivery": p_["delivery_id"],
+                   "region": p_["scope"]["region"], "audience": p_["scope"]["audience"],
+                   "date": p_["delivery_date"], "spend": p_["spend_usd"], "impressions": p_["impressions"],
+                   "clicks": p_["clicks"], "interactions": p_["interactions"],
+                   "reports": [{"id": o["report_id"], "event": o["event"], "count": o["count"],
+                                "definition": (o.get("definition") or "")[:120]} for o in p_["reports"][:4]],
+                   "creative": _creative(ev, p_["ad_id"])}
+                  for p_ in ev.peers(c["campaign_id"], c["as_of"])][:4]
+    return out
 
 
 SYSTEM = """You are the senior media planner at a marketing agency. Today's money split has ALREADY been
@@ -529,11 +628,17 @@ test. Analyzed comparisons are always reported when one is listed in the dossier
    {"status": "proposed", "comparison_id": null, "arms": [short names], "varied": [..], "held_fixed": [audience,
    placement, offer, CTA, spend per arm ...], "decision_rule": which primary and secondary result would make
    the client switch}. Do NOT add cost or timing fields; the engine attaches them.
-"rationale": 2-4 short sentences (under 90 words): what is funded and why, what was rejected and why (cite the trap: ineligible
+"rationale": 3-5 short sentences (under 120 words). FIRST answer every explicit ask in the request, in order
+   (e.g. "say whether...", "explain why...", "calculate...", "which...", "how much room..."), using the
+   numbers in plan_facts, derived, traps or test_feasibility; then: what is funded and why, what was rejected and why (cite the trap: ineligible
    scope, failed or pending secondary, superseded or late report, cap), and what would change the plan. Use
    only numbers that appear in the dossier.
 "term_reading": your own reading of the request's numeric terms, as {"min_outcomes": int|null,
    "per_arm_usd": number|null, "setup_fee_usd": number|null, "single_block": bool}.
+Calculations: never compute a number yourself when derived, plan_facts, block_options, test_feasibility or the
+traps already give it; quote it. A delivery named in the request appears in traps as question_reference_delivery
+with its CTR and interactions; for a peer engagement target use that delivery's rate as the target and say it is
+a benchmark only.
 Ground truth: plan_facts states the computed plan. Never contradict it: name exactly the FUNDED ads and markets
 it lists, give the NOT FUNDED reasons it gives, and use its test cost/balance/room numbers verbatim.
 proposed_change must be a concrete creative instruction (the new line of copy, the shot to open with, the crop),
@@ -695,7 +800,8 @@ def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, d
         "decision_metrics_json": decision_metrics(cells, money),
         "creative_recommendations_json": recs,
         "comparisons_json": comps,
-        "evidence_refs_json": evidence_refs(ev, case_id, cells, money, traps, checks),
+        "evidence_refs_json": evidence_refs(ev, case_id, cells, money, traps, checks, recs,
+                                            d.get("creative_hints"), comps),
         "rationale": (written.get("rationale") or "").strip(),
     }
     trace["dossier_chars"] = len(json.dumps(d, default=str))

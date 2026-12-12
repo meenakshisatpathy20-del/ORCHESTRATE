@@ -20,6 +20,10 @@ from pathlib import Path
 
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
 DEFAULT_MODEL = os.environ.get("LLM_MODEL", "gemini-3.5-flash")
+# Free-tier daily quotas are per model; when one is exhausted, the same request moves to the next model.
+FALLBACKS = [m for m in os.environ.get("LLM_FALLBACKS", "gemini-3.1-flash-lite,gemini-3.1-flash-lite-preview,gemini-3-flash-preview,"
+                                       "gemini-3.5-flash").split(",") if m]
+_EXHAUSTED: set = set()
 CACHE_DIR = Path(os.environ.get("LLM_CACHE_DIR", Path(__file__).resolve().parent.parent / ".llm_cache"))
 
 _lock = threading.Lock()
@@ -77,33 +81,53 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
         return out
 
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("LLM_API_KEY") or "proxy-injected"
-    req_data = json.dumps(body).encode()
-    delay = 4.0
-    last_err = None
-    for attempt in range(retries):
-        _wait_slot()
-        req = urllib.request.Request(f"{BASE_URL}/chat/completions", data=req_data, method="POST",
-                                     headers={"Content-Type": "application/json",
-                                              "Authorization": f"Bearer {api_key}"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                resp = json.loads(r.read())
-            break
-        except urllib.error.HTTPError as e:
-            last_err = f"HTTP {e.code}: {e.read()[:400]!r}"
-            if e.code in (429, 500, 502, 503, 504):
-                if os.environ.get("LLM_VERBOSE"):
-                    print(f"[llm] {model} retry after {last_err[:300]}", flush=True)
+    chain = [model] + [m for m in FALLBACKS if m != model]
+    resp, used, last_err = None, None, None
+    for m in chain:
+        if m in _EXHAUSTED:
+            continue
+        req_data = json.dumps(dict(body, model=m)).encode()
+        delay = 4.0
+        for attempt in range(retries):
+            _wait_slot()
+            req = urllib.request.Request(f"{BASE_URL}/chat/completions", data=req_data, method="POST",
+                                         headers={"Content-Type": "application/json",
+                                                  "Authorization": f"Bearer {api_key}"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    resp = json.loads(r.read())
+                used = m
+                break
+            except urllib.error.HTTPError as e:
+                raw = e.read()[:600].decode("utf-8", "replace")
+                last_err = f"{m} HTTP {e.code}: {raw}"
+                if e.code == 429 and "quota" in raw.lower() and "per minute" not in raw.lower() \
+                        and "perminute" not in raw.lower().replace(" ", ""):
+                    with _lock:
+                        _EXHAUSTED.add(m)          # daily quota gone: move to the next model
+                    if os.environ.get("LLM_VERBOSE"):
+                        print(f"[llm] {m} daily quota exhausted, falling back", flush=True)
+                    break
+                if e.code in (429, 500, 502, 503, 504):
+                    if os.environ.get("LLM_VERBOSE"):
+                        print(f"[llm] {m} retry after {last_err[:200]}", flush=True)
+                    time.sleep(delay)
+                    delay = min(delay * 2, 60)
+                    continue
+                if e.code == 404:              # model not offered to this key
+                    with _lock:
+                        _EXHAUSTED.add(m)
+                    break
+                raise RuntimeError(last_err) from None
+            except (urllib.error.URLError, TimeoutError) as e:
+                last_err = repr(e)
                 time.sleep(delay)
-                delay = min(delay * 2, 90)
-                continue
-            raise RuntimeError(last_err) from None
-        except (urllib.error.URLError, TimeoutError) as e:
-            last_err = repr(e)
-            time.sleep(delay)
-            delay = min(delay * 2, 90)
-    else:
-        raise RuntimeError(f"LLM call failed after {retries} attempts: {last_err}")
+                delay = min(delay * 2, 60)
+        if resp is not None:
+            break
+    if resp is None:
+        raise RuntimeError(f"LLM call failed on all models: {last_err}")
+    model = used
 
     text = resp["choices"][0]["message"].get("content") or ""
     out = {"text": text, "usage": resp.get("usage", {}), "model": model}

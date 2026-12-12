@@ -1,0 +1,2 @@
+# Python 3.10+. System tools: ffmpeg and ffprobe (used to cut timestamped frames from ad videos).
+Pillow>=9.0
