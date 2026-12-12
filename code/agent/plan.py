@@ -372,12 +372,14 @@ def evidence_refs(ev: Evidence, case_id: str, cells: list[dict], money: dict, tr
             for o in p_["reports"][:3]:
                 refs.append({"source_id": o["report_id"], "detail": f"Peer {p_['brand']} {o['event']}: "
                              f"{o['count']} ({o['stage']})."})
-    out, seen = [], set()
-    for r in refs:
-        key = (r["source_id"], r["detail"])
-        if key not in seen:
-            seen.add(key)
-            out.append(r)
+    out, by_id = [], {}
+    for r in refs:  # one entry per source; a source cited for two reasons keeps both details
+        prev = by_id.get(r["source_id"])
+        if prev is None:
+            by_id[r["source_id"]] = dict(r)
+            out.append(by_id[r["source_id"]])
+        elif r["detail"] not in prev["detail"]:
+            prev["detail"] += " " + r["detail"]
     return out
 
 
@@ -655,6 +657,11 @@ fall inside the window that played when played_windows are given.
 No markdown. Every number you write must come from the dossier."""
 
 
+def _canon_ids(text: str) -> str:
+    """IDs are lowercase in the data; a sentence-initial 'Ad_21' is the same id, written canonically."""
+    return re.sub(r"\b(Ad|AD|Scope|SCOPE|Delivery|Case|Report)_(\d+)\b", lambda m: m.group(1).lower() + "_" + m.group(2), text)
+
+
 def _as_obj(j):
     """Some models wrap the object in a list; unwrap it, else return {} so verify() asks for a repair."""
     if isinstance(j, list):
@@ -786,6 +793,24 @@ def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, d
             x[k] = [str(i) for i in v] if isinstance(v, list) else ([str(v)] if v else [])
         for k in ("estimated_cost_usd", "available_for_test_usd", "fits_budget", "fits_deadline"):
             x.pop(k, None)
+    if asks and re.search(r"\bpropose\b.{0,40}\btest|\btest\b.{0,30}\bpropos|follow-up (?:a/b )?test|next test",
+                          c["question"], re.I) and not any(x.get("status") == "proposed" for x in comps):
+        # the writer skipped a requested test: build it from the plan's own creative edit, one element varied
+        rec = next((x for x in written.get("creative_recommendations", []) or []
+                    if isinstance(x, dict) and x.get("proposed_change")), None)
+        funded = [a["ad_variant_id"] for a in money["allocations"]]
+        base = (rec or {}).get("ad_variant_id") or (funded[0] if funded else "current approved creative")
+        el = str((rec or {}).get("element") or "single creative element")
+        fixed = ["audience", "placement", "offer", "destination", "dates", "spend per arm"]
+        if "cta" not in el.lower():
+            fixed.insert(3, "CTA")
+        comps.append({"status": "proposed", "comparison_id": None,
+                      "arms": [f"{base} as approved", f"{base} with the {el} edit"],
+                      "varied": [el], "held_fixed": fixed,
+                      "change": (rec or {}).get("proposed_change"),
+                      "decision_rule": f"Roll out the edit if {c['objective']} improves per dollar and "
+                                       f"{c['sec_metric']} stays {c['sec_op']} {c['sec_limit']:g}%."})
+        trace["proposal_backstop"] = True
     if tests:
         props = [x for x in comps if x.get("status") == "proposed"]
         if not props:
@@ -814,7 +839,7 @@ def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, d
         "comparisons_json": comps,
         "evidence_refs_json": evidence_refs(ev, case_id, cells, money, traps, checks, recs,
                                             d.get("creative_hints"), comps),
-        "rationale": (written.get("rationale") or "").strip(),
+        "rationale": _canon_ids((written.get("rationale") or "").strip()),
     }
     trace["dossier_chars"] = len(json.dumps(d, default=str))
     return row, trace

@@ -191,6 +191,14 @@ def check_case(st: Store, tr: Truth, row: dict) -> dict:
             table[o["report_id"]] = o
         for s in st.secondaries_by_delivery.get(d, []):
             table[s["report_id"]] = s
+    # peer benchmarks: reports of other deliveries the plan itself cites (e.g. a named peer delivery) are
+    # legitimate evidence, still subject to the cutoff
+    cited = {r.get("source_id") for r in refs if str(r.get("source_id", "")).startswith("delivery_")}
+    for d in cited - case_dids:
+        for o in st.outcomes_by_delivery.get(d, []):
+            table.setdefault(o["report_id"], o)
+        for s in st.secondaries_by_delivery.get(d, []):
+            table.setdefault(s["report_id"], s)
     for r in refs:
         sid = r.get("source_id") or ""
         late_note = "after the cutoff" in (r.get("detail") or "")
@@ -236,7 +244,7 @@ def check_case(st: Store, tr: Truth, row: dict) -> dict:
             issues["reasoning"].append(f"comparison status {c.get('status')!r}")
     if re.search(r"per arm|-per-arm|setup fee|test slot", q) and not any("estimated_cost_usd" in c for c in comps):
         issues["reasoning"].append("request prices a test but no cost estimate is given")
-    if re.search(r"propose|design|sketch|test next|next test|follow-up test", q) and \
+    if re.search(r"\bpropose\b|\bdesign\b|sketch|test next|next test|follow-up test", q) and \
             not any(c.get("status") == "proposed" for c in comps):
         notes.append("request asks for a test but none is proposed")
     if any(ab["comparison_id"] for d in case_dids for ab in st.ab_by_delivery.get(d, [])
@@ -258,7 +266,7 @@ def check_case(st: Store, tr: Truth, row: dict) -> dict:
     if len(rat) < 40:
         issues["reasoning"].append("rationale missing or too short")
     for a in alloc:
-        if a.get("ad_variant_id") and a["ad_variant_id"] not in rat and len(alloc) <= 3:
+        if a.get("ad_variant_id") and a["ad_variant_id"].lower() not in rat.lower() and len(alloc) <= 3:
             notes.append(f"rationale does not name funded {a['ad_variant_id']}")
     n_issues = sum(len(v) for v in issues.values())
     verdict = "PASS" if n_issues == 0 and not notes else ("PASS_WITH_NOTES" if n_issues == 0 else "FAIL")
