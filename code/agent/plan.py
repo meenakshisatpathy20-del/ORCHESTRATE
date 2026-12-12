@@ -756,11 +756,14 @@ def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, d
             issues = verify(written, d)
             if issues:
                 trace["verify_first"] = issues
-                r2_ = write(d, "; ".join(issues))
-                cand = _as_obj(r2_["json"])
-                trace["llm"].append({"model": r2_.get("model"), "cached": r2_["cached"], "usage": r2_["usage"]})
-                if len(verify(cand, d)) <= len(issues):
-                    written = cand
+                try:
+                    r2_ = write(d, "; ".join(issues))
+                    cand = _as_obj(r2_["json"])
+                    trace["llm"].append({"model": r2_.get("model"), "cached": r2_["cached"], "usage": r2_["usage"]})
+                    if len(verify(cand, d)) <= len(issues):
+                        written = cand
+                except Exception as e:  # repair unavailable: keep the first draft if it is usable
+                    trace["repair_error"] = repr(e)[:300]
             trace["verify_final"] = verify(written, d)
             if any(i.startswith("missing key") for i in trace["verify_final"]):
                 raise ValueError("writer output missing keys after repair")

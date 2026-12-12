@@ -122,7 +122,7 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
                         _EXHAUSTED.add(m)
                     break
                 raise RuntimeError(last_err) from None
-            except (urllib.error.URLError, TimeoutError) as e:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
                 last_err = repr(e)
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
