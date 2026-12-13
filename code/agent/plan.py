@@ -659,7 +659,8 @@ No markdown. Every number you write must come from the dossier."""
 
 def _canon_ids(text: str) -> str:
     """IDs are lowercase in the data; a sentence-initial 'Ad_21' is the same id, written canonically."""
-    return re.sub(r"\b(Ad|AD|Scope|SCOPE|Delivery|Case|Report)_(\d+)\b", lambda m: m.group(1).lower() + "_" + m.group(2), text)
+    return re.sub(r"\b(ad|scope|delivery|case|report)[_ ](\d+)\b", lambda m: m.group(1).lower() + "_" + m.group(2),
+                  text, flags=re.I)
 
 
 def _single_change(prop: dict, recs: list) -> None:
