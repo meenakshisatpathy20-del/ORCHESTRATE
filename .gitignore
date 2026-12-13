@@ -11,3 +11,4 @@ __pycache__/
 .llm_cache/
 code/runs/
 .media_cache/
+INTERVIEW_PREP.md

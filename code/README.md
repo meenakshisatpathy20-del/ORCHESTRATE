@@ -61,12 +61,12 @@ request ─► evidence engine ─► request terms ─► vision compliance che
    zero caps, A/B tests that are not isolated, and partial playback windows. The engine also computes what
    would change the plan, for example "at most 2 failures of 17 to pass, and that result lands a day after the
    deadline".
-6. **LLM writer.** One `gemini-3.5-flash-lite` call per case receives a compact dossier, including plain-English
+6. **LLM writer.** One call per case to `gemini-3.5-flash-lite` (when its free daily quota is used up the client falls back to `gemini-3.1-flash-lite`, then Gemma 4 and `gemini-3-flash-preview`; the model behind every row is recorded in the trace) receives a compact dossier, including plain-English
    `plan_facts`. It writes creative recommendations, analyzed comparison findings, the proposed test and the
    rationale. It never touches the money.
 7. **Verifier.** It checks the schema and IDs, that every number in the prose appears in the evidence, that the
    rationale names exactly the funded ads, and that tests and creative advice appear only when the request asks
-   for them. A failing answer gets one repair call. Decision metrics, evidence references and test cost and
+   for them, and that a proposed A/B test varies exactly one element. A failing answer gets one repair call; if a requested test is still missing or varies more than one element, code builds or narrows it from the plan's own creative edit. Decision metrics, evidence references and test cost and
    timing fields are always computed in code.
 
 ### How comparison results are used
@@ -96,4 +96,4 @@ The scored run uses the Gemini free tier, so the billed cost is $0. Estimated li
 report. Every model and vision response is cached on disk (`.llm_cache/`, `.media_cache/`) under a hash of the
 exact request, so rerunning the command reproduces `output.csv` without new calls. Without the cache, the
 model's wording can vary between runs, but allocations, metrics, evidence references and test arithmetic are
-deterministic. If the API is unavailable, a case falls back to template text and is flagged in the trace.
+deterministic. If the API is unavailable, a case falls back to template text and is flagged in the trace. `LLM_REDO_MODELS=gemma-4-26b-a4b-it,gemma-4-31b-it` re-asks the main model for rows a fallback model answered and keeps the earlier answer if the main model is still unavailable.
