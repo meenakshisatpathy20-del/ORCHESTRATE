@@ -244,6 +244,9 @@ def check_case(st: Store, tr: Truth, row: dict) -> dict:
             issues["reasoning"].append(f"comparison status {c.get('status')!r}")
     if re.search(r"per arm|-per-arm|setup fee|test slot", q) and not any("estimated_cost_usd" in c for c in comps):
         issues["reasoning"].append("request prices a test but no cost estimate is given")
+    for c in comps:
+        if c.get("status") == "proposed" and len(c.get("varied") or []) != 1:
+            issues["reasoning"].append(f"proposed test varies {len(c.get('varied') or [])} elements, not one")
     if re.search(r"\bpropose\b|\bdesign\b|sketch|test next|next test|follow-up test", q) and \
             not any(c.get("status") == "proposed" for c in comps):
         notes.append("request asks for a test but none is proposed")

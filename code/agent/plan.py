@@ -662,6 +662,22 @@ def _canon_ids(text: str) -> str:
     return re.sub(r"\b(Ad|AD|Scope|SCOPE|Delivery|Case|Report)_(\d+)\b", lambda m: m.group(1).lower() + "_" + m.group(2), text)
 
 
+def _single_change(prop: dict, recs: list) -> None:
+    """A clean A/B test varies one element. Keep the element the creative edit targets; hold the rest fixed."""
+    target = next((str(r.get("element")) for r in recs if isinstance(r, dict) and r.get("element")), None)
+    varied = prop.get("varied") or []
+    if len(varied) == 1:
+        return
+    if not varied:
+        prop["varied"] = [target or "single creative element"]
+        return
+    keep = next((v for v in varied if target and (target.lower() in v.lower() or v.lower() in target.lower())),
+                varied[0])
+    prop["varied"] = [keep]
+    held = prop.get("held_fixed") or []
+    prop["held_fixed"] = held + [v for v in varied if v != keep and v not in held]
+
+
 def _as_obj(j):
     """Some models wrap the object in a list; unwrap it, else return {} so verify() asks for a repair."""
     if isinstance(j, list):
@@ -703,6 +719,13 @@ def verify(out: dict, d: dict) -> list[str]:
             issues.append("the request asks for a test or creative edit: give 1-2 creative_recommendations")
         if not any(isinstance(c, dict) and c.get("status") == "proposed" for c in out.get("comparisons", [])):
             issues.append("the request asks for a test: add exactly one proposed test")
+    for c in out.get("comparisons", []):
+        if isinstance(c, dict) and c.get("status") == "proposed":
+            v = c.get("varied")
+            n = len(v) if isinstance(v, list) else (1 if v else 0)
+            if n != 1:
+                issues.append("a proposed A/B test must vary exactly ONE element (list it in varied) and hold "
+                              f"everything else fixed; yours varies {n}")
     funded = {a["ad_variant_id"] for a in d["allocation"]["allocations"]}
     rat = out.get("rationale", "")
     for sent in re.split(r"(?<=[.!?])\s+", rat):
@@ -791,6 +814,8 @@ def plan_case(ev: Evidence, case_id: str, use_llm: bool = True) -> tuple[dict, d
         for k in ("arms", "varied", "held_fixed"):
             v = x.get(k)
             x[k] = [str(i) for i in v] if isinstance(v, list) else ([str(v)] if v else [])
+        if x.get("status") == "proposed":
+            _single_change(x, written.get("creative_recommendations", []) or [])
         for k in ("estimated_cost_usd", "available_for_test_usd", "fits_budget", "fits_deadline"):
             x.pop(k, None)
     if asks and re.search(r"\bpropose\b.{0,40}\btest|\btest\b.{0,30}\bpropos|follow-up (?:a/b )?test|next test",

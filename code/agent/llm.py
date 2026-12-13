@@ -62,6 +62,10 @@ def image_part(path: str | Path, mime: str | None = None) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
 
 
+# LLM_REDO_MODELS: cached answers produced by these fallback models are retried on the requested model
+REDO_MODELS = {m.strip() for m in os.environ.get("LLM_REDO_MODELS", "").split(",") if m.strip()}
+
+
 def chat(messages: list[dict], model: str | None = None, json_mode: bool = False, temperature: float = 0.0,
          max_tokens: int | None = None, retries: int = 6, timeout: int = 180) -> dict:
     """Return {"text", "json" (if json_mode), "usage", "cached", "model"}."""
@@ -74,14 +78,29 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
     key = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cpath = CACHE_DIR / f"{key}.json"
+    stale = None
     if cpath.exists():
         out = json.loads(cpath.read_text())
-        _record(out.get("model", model), out.get("usage"), True)
-        out["cached"] = True
-        return out
+        if out.get("model", model) in REDO_MODELS:
+            stale = out  # answered by a weaker fallback earlier: try the requested model again, keep this if it fails
+        else:
+            _record(out.get("model", model), out.get("usage"), True)
+            out["cached"] = True
+            return out
+    if stale is not None:
+        try:
+            return _live(body, model, json_mode, retries, timeout, cpath, chain=[model] + [
+                m for m in FALLBACKS if m != model and m not in REDO_MODELS])
+        except Exception:
+            _record(stale.get("model", model), stale.get("usage"), True)
+            stale["cached"] = True
+            return stale
+    return _live(body, model, json_mode, retries, timeout, cpath)
 
+
+def _live(body, model, json_mode, retries, timeout, cpath, chain=None):
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("LLM_API_KEY") or "proxy-injected"
-    chain = [model] + [m for m in FALLBACKS if m != model]
+    chain = chain or [model] + [m for m in FALLBACKS if m != model]
     resp, used, last_err = None, None, None
     for m in chain:
         if m in _EXHAUSTED:
