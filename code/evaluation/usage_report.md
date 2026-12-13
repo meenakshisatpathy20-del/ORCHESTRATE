@@ -13,33 +13,33 @@ Model calls that produced each row are counted once, whether the final pass read
 | media inspection | gemini-3.5-flash | 26 | 32,018 | 10,228 | 42,246 | 0.0352 |
 | media inspection | gemini-3.5-flash-lite | 60 | 73,796 | 19,439 | 93,235 | 0.0152 |
 | plan writer (+ repair) | gemini-3-flash-preview | 8 | 27,739 | 3,785 | 31,524 | 0.0178 |
-| plan writer (+ repair) | gemini-3.1-flash-lite | 407 | 1,502,440 | 155,434 | 1,657,874 | 0.2124 |
+| plan writer (+ repair) | gemini-3.1-flash-lite | 403 | 1,489,842 | 153,234 | 1,643,076 | 0.2103 |
 | plan writer (+ repair) | gemini-3.1-flash-lite-preview | 4 | 15,321 | 1,368 | 16,689 | 0.0021 |
 | plan writer (+ repair) | gemini-3.5-flash | 2 | 8,328 | 1,021 | 9,349 | 0.0051 |
-| plan writer (+ repair) | gemini-3.5-flash-lite | 2 | 5,843 | 923 | 6,766 | 0.0010 |
-| plan writer (+ repair) | gemma-4-26b-a4b-it | 139 | 497,487 | 46,516 | 544,003 | 0.0684 |
-| plan writer (+ repair) | gemma-4-31b-it | 16 | 58,671 | 7,690 | 66,361 | 0.0089 |
-| **Total** | | **750** | **2,324,759** | **254,537** | **2,579,296** | **0.3795** |
+| plan writer (+ repair) | gemini-3.5-flash-lite | 3 | 8,784 | 1,500 | 10,284 | 0.0015 |
+| plan writer (+ repair) | gemma-4-26b-a4b-it | 146 | 520,545 | 50,325 | 570,870 | 0.0722 |
+| plan writer (+ repair) | gemma-4-31b-it | 26 | 96,952 | 13,849 | 110,801 | 0.0152 |
+| **Total** | | **764** | **2,376,441** | **262,882** | **2,639,323** | **0.3880** |
 
 ## Per model
 
 | Model | Calls | Input | Output | Est. cost (USD) |
 |---|---|---|---|---|
 | gemini-3-flash-preview | 8 | 27,739 | 3,785 | 0.0178 |
-| gemini-3.1-flash-lite | 429 | 1,531,615 | 157,414 | 0.2161 |
+| gemini-3.1-flash-lite | 425 | 1,519,017 | 155,214 | 0.2140 |
 | gemini-3.1-flash-lite-preview | 4 | 15,321 | 1,368 | 0.0021 |
 | gemini-3.5-flash | 28 | 40,346 | 11,249 | 0.0402 |
-| gemini-3.5-flash-lite | 108 | 145,214 | 24,877 | 0.0245 |
-| gemma-4-26b-a4b-it | 155 | 504,948 | 47,978 | 0.0697 |
-| gemma-4-31b-it | 18 | 59,576 | 7,866 | 0.0091 |
+| gemini-3.5-flash-lite | 109 | 148,155 | 25,454 | 0.0250 |
+| gemma-4-26b-a4b-it | 162 | 528,006 | 51,787 | 0.0735 |
+| gemma-4-31b-it | 28 | 97,857 | 14,025 | 0.0154 |
 
 ## Per request
 
 - Requests in the run: 500
-- Total tokens: 2,579,296; average tokens per request: 5,159
-- Model calls per request: 1.50
-- Estimated total cost: $0.3795; estimated cost per request: $0.00076
+- Total tokens: 2,639,323; average tokens per request: 5,279
+- Model calls per request: 1.53
+- Estimated total cost: $0.3880; estimated cost per request: $0.00078
 - Rows that fell back to template text after a model failure: 0
-- Wall time of the final pass: 690.5 s
+- Wall time of the final pass: 2075.4 s
 
 Why the per-request footprint is small: allocations, decision metrics, evidence references and test arithmetic are computed in code. The model receives a compact dossier and writes only the creative, comparison and rationale parts. Free-tier daily quotas are per model, so the client moves to the next Gemini flash-lite model when one is used up; the model used for each row is recorded in `runs/scored_traces.jsonl`.
