@@ -98,6 +98,7 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
             return _live(body, model, json_mode, retries, timeout, cpath, chain=[model] + [
                 m for m in FALLBACKS if m != model and m not in REDO_MODELS])
         except Exception:
+            cpath.write_text(json.dumps(stale))  # never lose the earlier answer (a failure marker may have replaced it)
             _record(stale.get("model", model), stale.get("usage"), True)
             stale["cached"] = True
             return stale
