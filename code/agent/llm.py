@@ -81,6 +81,12 @@ def chat(messages: list[dict], model: str | None = None, json_mode: bool = False
     stale = None
     if cpath.exists():
         out = json.loads(cpath.read_text())
+        if out.get("failed"):
+            # this exact call failed on every model in the recorded run: replay the failure so reruns are identical
+            if not os.environ.get("LLM_RETRY_FAILED"):
+                raise RuntimeError("replayed failure: " + out.get("error", "")[:300])
+            cpath.unlink()
+            return chat(messages, model, json_mode, temperature, max_tokens, retries, timeout)
         if out.get("model", model) in REDO_MODELS:
             stale = out  # answered by a weaker fallback earlier: try the requested model again, keep this if it fails
         else:
@@ -148,6 +154,8 @@ def _live(body, model, json_mode, retries, timeout, cpath, chain=None):
         if resp is not None:
             break
     if resp is None:
+        if not os.environ.get("LLM_NO_FAIL_MARKERS"):
+            cpath.write_text(json.dumps({"failed": True, "error": str(last_err)[:2000]}))
         raise RuntimeError(f"LLM call failed on all models: {last_err}")
     model = used
 

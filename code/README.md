@@ -94,6 +94,6 @@ vision checks, test feasibility, traps raised, verifier results and token usage.
 ## Cost and reproducibility
 The scored run uses the Gemini free tier, so the billed cost is $0. Estimated list-price costs are in the usage
 report. Every model and vision response is cached on disk (`.llm_cache/`, `.media_cache/`) under a hash of the
-exact request, so rerunning the command reproduces `output.csv` without new calls. Without the cache, the
+exact request, so rerunning the command reproduces `output.csv` without new calls. A call that failed on every model is cached as a failure too, so a replay takes the same path; `LLM_RETRY_FAILED=1` tries those calls again. Without the cache, the
 model's wording can vary between runs, but allocations, metrics, evidence references and test arithmetic are
 deterministic. If the API is unavailable, a case falls back to template text and is flagged in the trace. `LLM_REDO_MODELS=gemma-4-26b-a4b-it,gemma-4-31b-it` re-asks the main model for rows a fallback model answered and keeps the earlier answer if the main model is still unavailable.
